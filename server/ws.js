@@ -251,14 +251,16 @@ export class WsConnection extends EventEmitter {
 }
 
 /**
- * Handle HTTP upgrades on `server` at `path`.
+ * Handle HTTP upgrades on `server` at `path`, one pathname or a list of them
+ * (the caller tells them apart with `req.url` in `onConnection`).
  * @param {import('node:http').Server} server
  * `verifyUpgrade(req)` runs before the 101: return true to accept, or
  * `{status, reason}` to answer with that HTTP error instead.
- * @param {{path?: string, onConnection: (conn: WsConnection, req: import('node:http').IncomingMessage) => void, heartbeatMs?: number, verifyUpgrade?: (req: import('node:http').IncomingMessage) => true | {status: number, reason: string}}} options
+ * @param {{path?: string | string[], onConnection: (conn: WsConnection, req: import('node:http').IncomingMessage) => void, heartbeatMs?: number, verifyUpgrade?: (req: import('node:http').IncomingMessage) => true | {status: number, reason: string}}} options
  */
 export function attachWebSocket(server, { path = '/lan', onConnection, heartbeatMs = 15_000, verifyUpgrade }) {
   const connections = new Set();
+  const paths = Array.isArray(path) ? path : [path];
 
   server.on('upgrade', (req, socket) => {
     // A client that resets mid-handshake would otherwise raise an unhandled 'error'.
@@ -270,7 +272,7 @@ export function attachWebSocket(server, { path = '/lan', onConnection, heartbeat
       // `//` and similar request targets throw; answer them like any other bad request.
     }
     const key = req.headers['sec-websocket-key'];
-    if (!url || url.pathname !== path || req.headers.upgrade?.toLowerCase() !== 'websocket' || !key) {
+    if (!url || !paths.includes(url.pathname) || req.headers.upgrade?.toLowerCase() !== 'websocket' || !key) {
       socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
       socket.destroy();
       return;

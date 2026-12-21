@@ -2,7 +2,7 @@
 /**
  * The local network host.
  *
- * It does two jobs: serve the app's files, and run the rooms. Serving the files
+ * It does two jobs: serve the app's files, and run the rooms (Card Games on /lan, Salvo on /bs). Serving the files
  * itself is the point — everyone on the network opens the same origin, so the
  * WebSocket is same-origin too and no browser blocks it as mixed content. A page
  * loaded from GitHub Pages over HTTPS cannot open a ws:// socket to a private
@@ -28,6 +28,7 @@ import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { attachWebSocket } from './ws.js';
 import { RoomHub } from './rooms.js';
+import { SalvoHub } from './battleship/hub.js';
 import { lanAddresses, primaryAddress } from './lan.js';
 import { DEFAULT_PORT } from '../src/net/roomcode.js';
 
@@ -270,6 +271,7 @@ export function createAppServer(overrides = {}) {
     maxRoomsPerIp: config.maxRoomsPerIp,
     log,
   });
+  const salvo = new SalvoHub({ maxRooms: config.maxRooms, maxRoomsPerIp: config.maxRoomsPerIp, log });
 
   // A flood hitting a per-IP limit must not become a flood of log lines.
   let lastLimitLog = 0;
@@ -311,6 +313,7 @@ export function createAppServer(overrides = {}) {
           port: config.port,
           addresses: config.public ? [] : lanAddresses(),
           rooms: hub.rooms.size,
+          salvoRooms: salvo.rooms.size,
         };
         // The caller's own address only: lets a deploy check TRUST_PROXY_HOPS by
         // opening this URL and seeing whether it shows their address or a proxy's.
@@ -344,7 +347,7 @@ export function createAppServer(overrides = {}) {
   upgradeSweep.unref?.();
 
   const sockets = attachWebSocket(server, {
-    path: '/lan',
+    path: ['/lan', '/bs'],
     verifyUpgrade(req) {
       checkChain(req);
       if (config.public && config.publicHosts.length && !config.publicHosts.includes(hostName(req.headers.host))) {
@@ -389,13 +392,16 @@ export function createAppServer(overrides = {}) {
         if (left > 0) perIp.set(ip, left);
         else perIp.delete(ip);
       });
-      hub.attach(conn);
+      // The upgrade handler already accepted this pathname, so the URL parses.
+      if (new URL(req.url, 'http://localhost').pathname === '/bs') salvo.attach(conn);
+      else hub.attach(conn);
     },
   });
 
   return {
     server,
     hub,
+    salvo,
     sockets,
     config,
     /** @returns {Promise<number>} the port actually bound */
@@ -411,6 +417,7 @@ export function createAppServer(overrides = {}) {
     close() {
       clearInterval(upgradeSweep);
       hub.close();
+      salvo.close();
       sockets.close();
       server.closeAllConnections?.();
       return new Promise((resolveClose) => (server.listening ? server.close(() => resolveClose()) : resolveClose()));
