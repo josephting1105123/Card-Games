@@ -116,6 +116,12 @@ export const SETTING_LIMITS = {
   startingChips: { min: 1, max: 1_000_000_000, step: 10 },
 };
 
+/**
+ * Every skill id any game's ai.js offers. Listed here because the browser loads
+ * this file without the AI modules.
+ */
+export const BOT_SKILLS = ['novice', 'casual', 'steady', 'sharp', 'expert', 'master', 'grandmaster'];
+
 /** Clamp whatever a host typed into something the table can actually run. */
 export function sanitiseSettings(input = {}) {
   const game = knownGame(input.game);
@@ -136,7 +142,7 @@ export function sanitiseSettings(input = {}) {
   out.startingChips = clamp('startingChips', Number.isFinite(stack) ? stack : stackForPot(out.pot));
   // baseMultiplier and capFactor stay at the defaults set above; Big Two
   // settles by cards left and has neither.
-  if (typeof input.botSkill === 'string') out.botSkill = input.botSkill;
+  if (BOT_SKILLS.includes(input.botSkill)) out.botSkill = input.botSkill;
   const humans = Number(input.humanSeats);
   if (Number.isFinite(humans)) out.humanSeats = Math.min(SEATS_BY_GAME[game], Math.max(1, Math.round(humans)));
   return out;

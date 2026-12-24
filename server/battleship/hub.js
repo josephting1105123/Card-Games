@@ -401,6 +401,8 @@ export class SalvoHub {
   rematch(conn, { room, seat }) {
     if (room.phase !== 'over') return this.fail(conn, 'a rematch needs a finished game', 'wrong_phase');
     if (!room.seats[0] || !room.seats[1]) return this.fail(conn, 'your opponent has left', 'wrong_phase');
+    // This seat already has that state; a repeat would re-broadcast a large frame to the opponent each time.
+    if (room.rematch[seat]) return undefined;
     room.rematch[seat] = true;
     if (room.rematch[0] && room.rematch[1]) {
       room.phase = 'placing';

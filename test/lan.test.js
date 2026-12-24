@@ -4,10 +4,11 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
+import { existsSync, readdirSync } from 'node:fs';
 import { WsConnection, acceptKey, attachWebSocket } from '../server/ws.js';
 import { RoomHub } from '../server/rooms.js';
 import { gameAdapter } from '../server/games.js';
-import { BIG2_MIN_STACK, C2S, S2C, potForStack } from '../src/net/protocol.js';
+import { BIG2_MIN_STACK, BOT_SKILLS, C2S, S2C, potForStack, sanitiseSettings } from '../src/net/protocol.js';
 import { DEFAULT_ROOM_CURRENCY, SOLO_CURRENCY } from '../src/core/currency.js';
 import { ALPHABET, CODE_LENGTH, formatCode, generateCode, parseCode, socketUrlFor } from '../src/net/roomcode.js';
 import { legalPlays } from '../src/games/doudizhu/moves.js';
@@ -2101,4 +2102,127 @@ test('a member who resumes into a seat dealt to a bot cannot play it, and the ha
   }
   Alice.close();
   back.close();
+});
+
+// --- security regressions --------------------------------------------------------
+
+/**
+ * A member over a bare TCP socket that creates a room and can then stop reading,
+ * which Node's WebSocket client cannot be made to do.
+ */
+async function rawCreator(t, url, settings) {
+  const { port } = new URL(url);
+  const socket = net.connect(Number(port), '127.0.0.1');
+  socket.on('error', () => {});
+  t.after(() => socket.destroy());
+  let received = '';
+  socket.on('data', (chunk) => { received += chunk.toString('latin1'); });
+  socket.write([
+    'GET /lan HTTP/1.1',
+    `Host: 127.0.0.1:${port}`,
+    'Upgrade: websocket',
+    'Connection: Upgrade',
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+    'Sec-WebSocket-Version: 13',
+    '\r\n',
+  ].join('\r\n'));
+  await waitFor(() => received.includes('\r\n\r\n'));
+  const body = Buffer.from(JSON.stringify({ t: 'create', name: 'Deaf', settings }));
+  const mask = [1, 2, 3, 4];
+  socket.write(Buffer.from([0x81, 0x80 | body.length, ...mask, ...body.map((byte, i) => byte ^ mask[i & 3])]));
+  await waitFor(() => /"token":"[^"]+"/.test(received));
+  socket.pause();
+  return { code: /"code":"([A-Z0-9]{5})"/.exec(received)[1], token: /"token":"([^"]+)"/.exec(received)[1] };
+}
+
+test('a member dropped for not reading costs the others no frame and can resume', async (t) => {
+  const host = await startHub();
+  t.after(() => host.stop());
+  const deaf = await rawCreator(t, host.url, { humanSeats: 2 });
+  const room = host.hub.rooms.get(deaf.code);
+  const [deafMember] = room.members.values();
+  const deafConn = deafMember.conn;
+
+  // The deaf member is first in the room, so it overflows while the reader is still to be sent to.
+  const alice = await connect(host);
+  alice.send({ t: 'join', code: deaf.code, name: 'Alice' });
+  await alice.next(S2C.ROOM);
+  const rooms = () => alice.log.filter((m) => m.t === S2C.ROOM).length;
+  // Joining sends the host's peer two ROOM frames, and both must be in before counting.
+  await waitFor(() => rooms() === 2);
+  const before = rooms();
+
+  let sent = 0;
+  while (deafMember.connected && sent < 20_000) {
+    // Batched, so the reader's own queue drains between batches.
+    for (let i = 0; i < 100 && !deafConn.socket.destroyed; i++, sent++) host.hub.broadcastRoom(room);
+    await waitFor(() => rooms() >= before + sent);
+    if (deafConn.socket.destroyed) await waitFor(() => !deafMember.connected);
+  }
+  assert.equal(deafConn.socket.destroyed, true);
+  // One more than was broadcast here: the hub's own announcement of the drop.
+  await waitFor(() => rooms() === before + sent + 1);
+  const told = alice.log.findLast((m) => m.t === S2C.ROOM);
+  assert.equal(told.room.seats[0].connected, false);
+
+  const back = await connect(host);
+  back.send({ t: 'resume', code: deaf.code, token: deaf.token });
+  assert.equal((await back.next(S2C.ROOM)).room.seats[0].connected, true);
+  alice.close();
+  back.close();
+});
+
+test('only a known bot skill is accepted from a client', () => {
+  for (const bad of ['x'.repeat(1 << 20), '__proto__', 'constructor', 5]) {
+    assert.equal(sanitiseSettings({ botSkill: bad }).botSkill, 'steady', String(bad).slice(0, 20));
+  }
+  assert.equal(BOT_SKILLS.length, 7);
+  for (const skill of BOT_SKILLS) assert.equal(sanitiseSettings({ botSkill: skill }).botSkill, skill);
+});
+
+test('BOT_SKILLS lists exactly the skills the games\' AI modules offer', async () => {
+  const games = new URL('../src/games/', import.meta.url);
+  const offered = new Set();
+  for (const entry of readdirSync(games, { withFileTypes: true })) {
+    const ai = new URL(`${entry.name}/ai.js`, games);
+    if (!entry.isDirectory() || !existsSync(ai)) continue;
+    for (const id of Object.keys((await import(ai)).SKILLS)) offered.add(id);
+  }
+  assert.deepEqual([...BOT_SKILLS].sort(), [...offered].sort());
+});
+
+test('room codes do not come from Math.random', () => {
+  const real = Math.random;
+  Math.random = () => { throw new Error('predictable'); };
+  try {
+    let code;
+    assert.doesNotThrow(() => { code = generateCode(); });
+    assert.equal(code.length, CODE_LENGTH);
+    assert.ok([...code].every((ch) => ALPHABET.includes(ch)));
+  } finally {
+    Math.random = real;
+  }
+});
+
+test('again in the middle of a hand is ignored, and deals once the hand is over', async (t) => {
+  const host = await startHost();
+  t.after(() => host.stop());
+  const alice = await connect(host);
+  alice.send({ t: 'create', name: 'Alice', settings: { humanSeats: 1 } });
+  await alice.next(S2C.ROOM);
+  alice.send({ t: 'start' });
+  await alice.next(S2C.VIEW);
+
+  alice.send({ t: 'again' });
+  // Messages are handled in order, so the reply to this one marks `again` as done.
+  alice.send({ t: 'nonsense' });
+  assert.match((await alice.next(S2C.ERROR)).message, /unknown message/);
+  assert.deepEqual([...new Set(alice.log.filter((m) => m.t === S2C.VIEW).map((m) => m.hand))], [1]);
+
+  const stop = autopilot(alice);
+  await alice.next(S2C.RESULT, 20_000);
+  stop();
+  alice.send({ t: 'again' });
+  await alice.until(S2C.VIEW, (m) => m.hand === 2);
+  alice.close();
 });

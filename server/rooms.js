@@ -475,6 +475,9 @@ export class RoomHub {
   again(conn) {
     const room = this.roomOf(conn);
     if (room.hostId !== conn.data.member) return this.fail(conn, 'only the room host can deal again');
+    // A second press on "next hand" lands here after the deal already worked, so
+    // there is nothing to tell the host.
+    if (room.phase === 'playing') return;
     if (this.nobodySeated(room)) return this.fail(conn, 'nobody is sitting at the table');
     return this.tryDeal(conn, room);
   }

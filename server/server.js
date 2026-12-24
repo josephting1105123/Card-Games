@@ -21,6 +21,7 @@
  */
 
 import { createServer } from 'node:http';
+import { isIPv6 } from 'node:net';
 import { createReadStream, promises as fs } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { pipeline } from 'node:stream';
@@ -104,6 +105,31 @@ export function clientIp(req, trustProxyHops) {
 /** How many addresses the request's X-Forwarded-For carries. */
 export function forwardedEntries(req) {
   return String(req.headers['x-forwarded-for'] ?? '').split(',').map((e) => e.trim()).filter(Boolean).length;
+}
+
+/**
+ * What the per-IP limits count by. One host usually holds a whole IPv6 /64, so
+ * counting single addresses would let it sidestep every limit by rotating them.
+ */
+export function limitKey(address) {
+  const a = String(address ?? '').trim().toLowerCase().replace(/%.*$/, '');
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(a);
+  if (mapped) return mapped[1];
+  if (!isIPv6(a)) return a;
+  const toGroups = (part) => (part ? part.split(':') : []).flatMap((g) => {
+    if (!g.includes('.')) return [parseInt(g, 16)];
+    const [w, x, y, z] = g.split('.').map(Number);
+    return [w * 256 + x, y * 256 + z];
+  });
+  const [head, tail] = a.split('::');
+  const left = toGroups(head);
+  const right = toGroups(tail);
+  const groups = tail === undefined ? left : [...left, ...Array(8 - left.length - right.length).fill(0), ...right];
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+    const [hi, lo] = groups.slice(6);
+    return [hi >> 8, hi & 255, lo >> 8, lo & 255].join('.');
+  }
+  return `${groups.slice(0, 4).map((g) => g.toString(16)).join(':')}::/64`;
 }
 
 /**
@@ -357,6 +383,7 @@ export function createAppServer(overrides = {}) {
       // a visitor's browser, and those must not spend the visitor's upgrade budget.
       if (!originAllowed(req, config)) return { status: 403, reason: 'Forbidden' };
       const ip = clientIp(req, config.trustProxyHops);
+      const key = limitKey(ip);
       // A private address on the public host is a proxy's, not a player's; with
       // it the per-IP limits would throttle everyone behind the proxy together.
       const proxyAddress = config.public && isPrivateAddress(ip);
@@ -364,18 +391,18 @@ export function createAppServer(overrides = {}) {
         logLimit('per-IP limits skipped, TRUST_PROXY_HOPS looks wrong (client address is private or loopback)', ip, req);
       } else {
         const now = Date.now();
-        const times = upgradeTimes.get(ip) ?? [];
+        const times = upgradeTimes.get(key) ?? [];
         while (times.length && times[0] <= now - UPGRADE_WINDOW_MS) times.shift();
         if (times.length >= config.upgradesPerIp) {
-          upgradeTimes.set(ip, times);
+          upgradeTimes.set(key, times);
           logLimit('per-IP upgrade rate limit hit', ip, req);
           return { status: 429, reason: 'Too Many Requests' };
         }
         times.push(now);
-        upgradeTimes.set(ip, times);
+        upgradeTimes.set(key, times);
       }
       if (sockets.connections.size >= config.maxConnections) return { status: 503, reason: 'Service Unavailable' };
-      if (!proxyAddress && (perIp.get(ip) ?? 0) >= config.maxConnPerIp) {
+      if (!proxyAddress && (perIp.get(key) ?? 0) >= config.maxConnPerIp) {
         logLimit('per-IP connection cap hit', ip, req);
         return { status: 429, reason: 'Too Many Requests' };
       }
@@ -383,14 +410,15 @@ export function createAppServer(overrides = {}) {
     },
     onConnection(conn, req) {
       const ip = clientIp(req, config.trustProxyHops);
-      conn.data.ip = ip;
+      const key = limitKey(ip);
+      conn.data.ip = key;
       conn.data.ipTrusted = !(config.public && isPrivateAddress(ip));
       conn.data.forwardedEntries = forwardedEntries(req);
-      perIp.set(ip, (perIp.get(ip) ?? 0) + 1);
+      perIp.set(key, (perIp.get(key) ?? 0) + 1);
       conn.on('close', () => {
-        const left = (perIp.get(ip) ?? 1) - 1;
-        if (left > 0) perIp.set(ip, left);
-        else perIp.delete(ip);
+        const left = (perIp.get(key) ?? 1) - 1;
+        if (left > 0) perIp.set(key, left);
+        else perIp.delete(key);
       });
       // The upgrade handler already accepted this pathname, so the URL parses.
       if (new URL(req.url, 'http://localhost').pathname === '/bs') salvo.attach(conn);

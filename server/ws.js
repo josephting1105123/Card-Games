@@ -13,8 +13,19 @@ import { EventEmitter } from 'node:events';
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const OP = { CONT: 0x0, TEXT: 0x1, BINARY: 0x2, CLOSE: 0x8, PING: 0x9, PONG: 0xa };
-/** Refuse anything larger rather than buffering it. */
-const MAX_MESSAGE = 1 << 20; // 1 MiB
+/**
+ * Refuse anything larger rather than buffering it. The largest real message is
+ * under 1 KB, and the limit also bounds how much onData re-copies as a frame
+ * trickles in.
+ */
+const MAX_MESSAGE = 16 * 1024;
+/** Bytes allowed to wait for a peer that is not reading before it is dropped. */
+const MAX_QUEUED = 256 * 1024;
+/**
+ * Bytes alone are not enough: every queued write also holds a Buffer, a callback
+ * and a stream entry, which dwarf the payload of a tiny frame.
+ */
+const MAX_QUEUED_FRAMES = 500;
 /** More than this many messages inside the window closes the connection. */
 const FLOOD_MAX_MESSAGES = 40;
 const FLOOD_WINDOW_MS = 10_000;
@@ -37,6 +48,8 @@ export class WsConnection extends EventEmitter {
     this.socket = socket;
     this.id = randomBytes(8).toString('hex');
     this.open = true;
+    this.overflowed = false;
+    this.queuedFrames = 0;
     this.lastSeen = Date.now();
     this.buffer = Buffer.alloc(0);
     this.fragments = [];
@@ -68,6 +81,7 @@ export class WsConnection extends EventEmitter {
   }
 
   onData(chunk) {
+    if (!this.open) return;
     // Any inbound bytes prove the peer is alive, pongs included.
     this.lastSeen = Date.now();
     this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
@@ -178,7 +192,15 @@ export class WsConnection extends EventEmitter {
   }
 
   sendFrame(opcode, payload) {
-    if (!this.open) return;
+    if (!this.open || this.overflowed) return;
+    // Not this.destroy(): that emits 'close' synchronously, and this runs inside
+    // the hubs' broadcast loops, so the hub would change the room mid-loop. The
+    // socket's own 'close' arrives later and onClose() emits it then.
+    if (this.socket.writableLength > MAX_QUEUED || this.queuedFrames >= MAX_QUEUED_FRAMES) {
+      this.overflowed = true;
+      this.socket.destroy?.();
+      return;
+    }
     const length = payload.length;
     let header;
     if (length < 126) {
@@ -201,7 +223,11 @@ export class WsConnection extends EventEmitter {
     try {
       // A write to a socket the peer has already dropped fails asynchronously,
       // so the callback matters as much as the try/catch.
+      // A socket that reports no queue length (a test fake) may never call back.
+      const counted = typeof this.socket.writableLength === 'number' ? 1 : 0;
+      this.queuedFrames += counted;
       this.socket.write(Buffer.concat([header, payload]), (error) => {
+        this.queuedFrames -= counted;
         if (error) this.destroy();
       });
     } catch {

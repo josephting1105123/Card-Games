@@ -21,8 +21,12 @@ export const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const CODE_LENGTH = 5;
 export const DEFAULT_PORT = 8787;
 
+// Math.random's state can be worked out from a few codes, which would give away
+// everyone else's.
+const secureRandom = () => globalThis.crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32;
+
 /** @param {() => number} [rng] */
-export function generateCode(rng = Math.random) {
+export function generateCode(rng = secureRandom) {
   let out = '';
   for (let i = 0; i < CODE_LENGTH; i++) out += ALPHABET[Math.floor(rng() * ALPHABET.length)];
   return out;

@@ -1134,3 +1134,16 @@ test('an unknown WebSocket path still gets a 400', async (t) => {
   });
   assert.equal(status, '400');
 });
+
+test('a repeated rematch from one seat sends nothing, and the other seat can still accept', (t) => {
+  const hub = mkHub(t);
+  const { a, b } = inBattle(hub);
+  playToTheEnd(a, b);
+  a.say({ t: 'rematch' });
+  const heard = [a.sent.length, b.sent.length];
+  a.say({ t: 'rematch' });
+  assert.deepEqual([a.sent.length, b.sent.length], heard);
+  b.say({ t: 'rematch' });
+  assert.equal(a.state().phase, 'placing');
+  assert.equal(b.state().phase, 'placing');
+});

@@ -13,7 +13,7 @@
  * stamp by hand.
  */
 
-const CACHE = 'card-games-856d8a44a067';
+const CACHE = 'card-games-c160630647ad';
 
 const PRECACHE = [
   './',

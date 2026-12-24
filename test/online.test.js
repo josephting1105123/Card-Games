@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { createAppServer, clientIp, originAllowed } from '../server/server.js';
+import { createAppServer, clientIp, originAllowed, limitKey } from '../server/server.js';
 import { S2C } from '../src/net/protocol.js';
 
 const PAGES = 'https://josephting1105123.github.io';
@@ -686,5 +686,176 @@ test('private and loopback addresses are recognised, mapped forms included', asy
   }
   for (const ip of ['203.0.113.9', '172.15.0.1', '172.32.0.1', '192.169.0.1', '11.0.0.1', '2001:db8::1', '::ffff:203.0.113.9', 'unknown', 'fe80::1']) {
     assert.equal(isPrivateAddress(ip), false, ip);
+  }
+});
+
+// --- message size, send queue and IPv6 limits ----------------------------------
+
+/** A `create` message padded out to exactly `bytes` bytes. */
+function sizedCreate(bytes) {
+  const empty = JSON.stringify({ t: 'create', name: 'A', pad: '' }).length;
+  return Buffer.from(JSON.stringify({ t: 'create', name: 'A', pad: 'x'.repeat(bytes - empty) }));
+}
+
+/** Send `message` in `count` fragments of near-equal size. */
+function sendFragments(client, message, count) {
+  const size = Math.floor(message.length / count);
+  for (let i = 0; i < count; i++) {
+    const last = i === count - 1;
+    client.socket.write(maskedFrame(i ? 0x0 : 0x1, message.subarray(i * size, last ? message.length : (i + 1) * size), { fin: last }));
+  }
+}
+
+// Waiting for "closed or answered" makes a server that wrongly accepts fail on the assertion, not a timeout.
+const closedOrAnswered = (frames) => closeFrame(frames) ?? roomFrame(frames);
+
+test('a 16384-byte message is answered; one byte more closes with 1002, whole or fragmented', async () => {
+  const { app, port } = await start();
+  const clients = [];
+  const open = async () => {
+    const client = await rawConnect(port);
+    clients.push(client);
+    return client;
+  };
+  try {
+    const fits = await open();
+    fits.socket.write(maskedFrame(0x1, sizedCreate(16_384)));
+    await until(fits, closedOrAnswered);
+    assert.ok(roomFrame(fits.frames), 'the largest allowed message is answered');
+    assert.equal(closeCode(fits.frames), null);
+
+    const whole = await open();
+    whole.socket.write(maskedFrame(0x1, sizedCreate(16_385)));
+    await until(whole, closedOrAnswered);
+    assert.equal(closeCode(whole.frames), 1002);
+
+    const pieces = await open();
+    sendFragments(pieces, sizedCreate(16_385), 5);
+    await until(pieces, closedOrAnswered);
+    assert.equal(closeCode(pieces.frames), 1002);
+  } finally {
+    await finish(app, clients);
+  }
+});
+
+test('a 16384-byte message in many fragments is delivered once, intact', async () => {
+  const { app, port } = await start();
+  const clients = [];
+  try {
+    const client = await rawConnect(port);
+    clients.push(client);
+    const [conn] = app.sockets.connections;
+    const delivered = [];
+    conn.on('message', (text) => delivered.push(text));
+    const message = sizedCreate(16_384);
+    // 40, not MAX_FRAGMENTS: every fragment also counts toward the 40-frame flood limit.
+    sendFragments(client, message, 40);
+    await until(client, closedOrAnswered);
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0], message.toString());
+    assert.equal(closeCode(client.frames), null);
+  } finally {
+    await finish(app, clients);
+  }
+});
+
+/** A connected client that has stopped reading, plus the server's end of it. */
+async function deafClient(app, port, clients) {
+  const client = await rawConnect(port);
+  clients.push(client);
+  client.socket.pause();
+  const [conn] = app.sockets.connections;
+  const seen = { closes: 0 };
+  conn.on('close', () => { seen.closes += 1; });
+  return { conn, seen };
+}
+
+test('a client that never reads is destroyed with a bounded queue and closes once', async () => {
+  const { app, port } = await start();
+  const clients = [];
+  try {
+    const { conn, seen } = await deafClient(app, port, clients);
+    const text = 'x'.repeat(16_000);
+    let peak = 0;
+    for (let i = 0; i < 2_000 && !conn.socket.destroyed; i++) {
+      conn.send(text);
+      peak = Math.max(peak, conn.socket.writableLength);
+    }
+    assert.equal(conn.socket.destroyed, true);
+    assert.ok(peak <= 256 * 1024 + text.length + 4, `queued ${peak} bytes`);
+    for (let i = 0; i < 50 && seen.closes === 0; i++) await settle(20);
+    conn.send(text);
+    await settle(50);
+    assert.equal(seen.closes, 1);
+  } finally {
+    await finish(app, clients);
+  }
+});
+
+test('tiny frames to a client that never reads are capped by count', async () => {
+  const { app, port } = await start();
+  const clients = [];
+  try {
+    const { conn, seen } = await deafClient(app, port, clients);
+    let peak = 0;
+    for (let i = 0; i < 5_000 && !conn.socket.destroyed; i++) {
+      conn.send('');
+      peak = Math.max(peak, conn.queuedFrames);
+    }
+    assert.equal(conn.socket.destroyed, true);
+    assert.ok(peak <= 500, `queued ${peak} frames`);
+    for (let i = 0; i < 50 && seen.closes === 0; i++) await settle(20);
+    assert.equal(seen.closes, 1);
+  } finally {
+    await finish(app, clients);
+  }
+});
+
+test('a client that keeps reading is not dropped over many batches', async () => {
+  const { app, port } = await start();
+  const clients = [];
+  try {
+    const client = await rawConnect(port);
+    clients.push(client);
+    const [conn] = app.sockets.connections;
+    await until(client, (frames) => frames.length >= 1);
+    const before = client.frames.length;
+    const text = 'x'.repeat(1_000);
+    // 2,000 frames and 2 MB in all, well past both caps had any of it stayed queued.
+    for (let batch = 1; batch <= 20; batch++) {
+      for (let i = 0; i < 100; i++) conn.send(text);
+      await until(client, (frames) => frames.length >= before + batch * 100);
+    }
+    assert.equal(conn.open, true);
+    assert.equal(conn.socket.destroyed, false);
+  } finally {
+    await finish(app, clients);
+  }
+});
+
+test('the per-address key is the IPv6 /64, and IPv4-mapped forms are the IPv4 address', () => {
+  assert.equal(limitKey('2001:db8:1:2::1'), '2001:db8:1:2::/64');
+  assert.equal(limitKey('2001:0DB8:1:2:ffff::9'), '2001:db8:1:2::/64');
+  assert.equal(limitKey('2001:db8:1:3::1'), '2001:db8:1:3::/64');
+  for (const address of ['203.0.113.7', '::ffff:203.0.113.7', '::ffff:cb00:7107']) {
+    assert.equal(limitKey(address), '203.0.113.7', address);
+  }
+  for (const other of ['unknown', '', 'garbage']) assert.equal(limitKey(other), other);
+});
+
+test('addresses inside one IPv6 /64 share the per-address connection cap', async () => {
+  const { app, port } = await start({ maxConnPerIp: 10, upgradesPerIp: 100, trustProxyHops: 1 });
+  const clients = [];
+  const from = async (address) => {
+    const client = await rawConnect(port, { headers: { 'X-Forwarded-For': address } });
+    clients.push(client);
+    return client.status;
+  };
+  try {
+    for (let i = 1; i <= 10; i++) assert.equal(await from(`2001:db8:1:2::${i}`), 101);
+    assert.equal(await from('2001:db8:1:2:ffff::11'), 429);
+    assert.equal(await from('2001:db8:1:3::1'), 101, 'another /64 has its own allowance');
+  } finally {
+    await finish(app, clients);
   }
 });

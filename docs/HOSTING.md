@@ -67,12 +67,14 @@ started with `node server/server.js`, health-checked on `/healthz`.
 | `PUBLIC` | unset | `1` for the online host: no LAN address is advertised and private-network origins are not trusted. |
 | `ALLOWED_ORIGINS` | `https://play.entropicsoftwarelabs.com`, `https://josephting1105123.github.io`, `https://entropicsoftwarelabs.com`, `https://www.entropicsoftwarelabs.com` | Comma-separated origins allowed to open a WebSocket. A missing Origin and the server's own host are always allowed. Without `PUBLIC`, http pages on localhost and private addresses are allowed too. |
 | `TRUST_PROXY_HOPS` | 0 | Proxies in front. The client is that many entries from the right in `X-Forwarded-For`; 0 uses the socket address. |
-| `MAX_CONN_PER_IP` | 20 | Live WebSocket connections per client address; the next one gets a 429. |
-| `UPGRADES_PER_IP` | 10 | WebSocket connects allowed per client address in any 10 seconds; more get a 429. |
+| `MAX_CONN_PER_IP` | 20 | Live WebSocket connections per client address (an IPv6 /64 counts as one address); the next one gets a 429. |
+| `UPGRADES_PER_IP` | 10 | WebSocket connects allowed per client address in any 10 seconds (an IPv6 /64 counts as one address); more get a 429. |
 | `MAX_CONNECTIONS` | 1000 | Live WebSocket connections in total; the next one gets a 503. |
 | `MAX_ROOMS` | 300 | Rooms open at once. Empty rooms are dropped first when it is reached. |
-| `MAX_ROOMS_PER_IP` | 3 | Rooms with players in them that one client address may have created. |
+| `MAX_ROOMS_PER_IP` | 3 | Rooms with players in them that one client address may have created (an IPv6 /64 counts as one address). |
 | `PUBLIC_HOSTS` | `cards.entropicsoftwarelabs.com` when `PUBLIC` is set | Comma-separated hostnames a WebSocket may connect through. `*` accepts any, for testing before DNS. Ignored without `PUBLIC`. |
 
 A connection that sends more than 40 frames of any kind in 10 seconds is closed with
 code 1008, and so is one that tries five room codes or resume tokens that don't exist.
+A message over 16 KiB closes the connection with code 1002. A client that leaves more
+than 256 KiB or 500 messages unread is dropped, and may resume its seat.
