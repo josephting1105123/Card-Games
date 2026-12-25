@@ -131,6 +131,20 @@
    touch bigger than the backs it replaces, since it is now meant to be read. */
 .b2-seat__backs.is-revealed .card { --card-w: clamp(24px, 5.4vh, 40px); margin-left: calc(var(--card-w) * -0.42); box-shadow: var(--card-shadow); }
 
+/* --- three seats -------------------------------------------------------------
+   Hands run to 18, so everything here is scoped to .is-three and the four-seat
+   table is untouched. Nobody sits across. */
+.b2-seat[hidden], .b2-play[hidden] { display: none; }
+.b2-table.is-three .b2-seat__backs .card:not(:first-child) { margin-left: calc(var(--card-w) * -0.74); }
+/* A revealed hand wraps into rows of nine inside the seat, rather than running
+   into the play zones beside it. Each column is the visible sliver of a card. */
+.b2-table.is-three .b2-seat__backs.is-revealed {
+  display: grid; grid-template-columns: repeat(9, calc(var(--reveal-w) * 0.45));
+  gap: 2px 0; padding-right: calc(var(--reveal-w) * 0.55);
+  --reveal-w: clamp(24px, 4.8vh, 34px);
+}
+.b2-table.is-three .b2-seat__backs.is-revealed .card { --card-w: var(--reveal-w); margin-left: 0; }
+
 /* --- the trick, one landing zone per seat ---------------------------------- */
 
 .b2-play {
@@ -280,7 +294,9 @@
 /* --- shuffle and deal -------------------------------------------------------
    Transform and opacity only. One flight leg (b2-fly) is reused for every
    phase of the deal, the same way table.css's cg-fly is: big2.js writes the
-   ten --f*/--t* custom properties per call and restarts the animation. */
+   ten --f-* and --t-* custom properties per call and restarts the animation.
+   (Never write those two joined by a slash: it closes this comment early and
+   silently drops the .b2-dealer rule below.) */
 
 .b2-dealer { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
 .b2-dealer__card, .b2-dealer__flyer {
@@ -433,13 +449,12 @@
   .b2-result__lines { font-size: 12px; line-height: 1.3; margin: 0 0 8px; gap: 2px; }
   .b2-result__toggle { margin-top: 4px; }
 
-  /* The collapsed bar's own safe band (the HUD strip above seatTop) is only
-     ~40px tall at these heights — measured, not assumed, since it is the
-     seat plate's own top clamp doing the work, not a plain fraction of the
-     viewport — against the roomier defaults above, which alone measured
-     tall enough to reach past seatTop's plate at 844x390. Every value below
-     was sized to that ~40px, not guessed. */
-  .b2-overlay.is-collapsed { padding: 2px 8px; }
+  /* The collapsed bar does not fit between the HUD pills at phone widths (667px
+     leaves about 160px between them for a ~225px bar), so it docks just under
+     the HUD row, on the left: the top seat holds the middle of that band, and
+     the side seats start well below it. 43px clears the tallest HUD here
+     (40.5px at 844x390). Kept small so it stays above the side seats. */
+  .b2-overlay.is-collapsed { place-items: start; padding: 43px 8px 2px; }
   .b2-overlay.is-collapsed .b2-result { padding: 2px 6px; gap: 6px; }
   .b2-overlay.is-collapsed .b2-result__head { gap: 5px; }
   .b2-overlay.is-collapsed .b2-result__title,

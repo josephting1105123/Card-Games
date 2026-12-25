@@ -17,11 +17,12 @@ import { ratingTitle } from '../core/elo.js';
 import { livePotBig2 } from '../core/livepot.js';
 import { gameStats, recordResult } from '../core/profile.js';
 import { makeRng, randomSeed } from '../core/rng.js';
-import { SEATS, HAND_SIZE, Phase, canPass, createGame, pass, play, seatView, settle } from '../games/big2/engine.js';
+import { SEATS, Phase, canPass, createGame, pass, play, seatView, settle } from '../games/big2/engine.js';
 import { skillByName } from '../games/big2/ai.js';
 import { botTurn } from '../games/big2/match.js';
 import { beats, classify, comboName, describeCombo, cardValue, SUIT_ORDER } from '../games/big2/rules.js';
 import { findHints } from '../games/big2/moves.js';
+import { SUIT_SYMBOL, cardFromId, rankLabel } from '../core/cards.js';
 import { cardElement, installCardDefs } from './cardart.js';
 import { announce, clear, el, wait } from './dom.js';
 import { enableTableFullscreen } from './fullscreen.js';
@@ -34,6 +35,9 @@ const RESULT_DELAY_MS = 1000;
 const BOT_NAMES = ['Mei', 'Chen', 'Lin', 'Bao', 'Fang', 'Hui', 'Qiao', 'Rong'];
 // Same card art as Dou Di Zhu's table (tableview.js) so the two read alike.
 const BOLD = { style: 'bold' };
+/** A three-seat deal can hand one seat 18; four seats never pass 13. */
+const MAX_BACKS = 18;
+const cardName = (id) => { const card = cardFromId(id); return `${rankLabel(card.rank)}${SUIT_SYMBOL[card.suit]}`; };
 
 // Highest card on the left, lowest on the right, the way Dou Di Zhu fans a
 // hand. SUIT_ORDER is an array, so a suit's strength is its index.
@@ -421,17 +425,24 @@ export class Big2View {
   /** Which seat sits in each of the three opponent slots, from here. */
   seatForSlot(slot) {
     const me = this.view.seat;
+    const count = this.view.players.length;
     if (slot === 'self') return me;
-    if (slot === 'right') return (me + 1) % SEATS;
-    if (slot === 'top') return (me + 2) % SEATS;
-    return (me + 3) % SEATS; // left
+    if (slot === 'right') return (me + 1) % count;
+    // Three seats play left and right only; nobody sits across.
+    if (slot === 'top') return count === 3 ? null : (me + 2) % count;
+    return (me + count - 1) % count; // left
   }
 
   renderSeats() {
     const view = this.view;
     const finished = view.phase === Phase.FINISHED;
+    const three = view.players.length === 3;
+    this.nodes.table.classList.toggle('is-three', three);
+    this.nodes.seatTop.wrap.hidden = three;
+    this.nodes.plays.top.hidden = three;
     for (const [slot, node] of [['top', this.nodes.seatTop], ['left', this.nodes.seatLeft], ['right', this.nodes.seatRight]]) {
       const seat = this.seatForSlot(slot);
+      if (seat === null) continue;
       const player = view.players[seat];
       node.name.textContent = player.name;
       node.avatar.textContent = player.name.slice(0, 1).toUpperCase();
@@ -451,7 +462,7 @@ export class Big2View {
         continue;
       }
       node.backs.classList.remove('is-revealed');
-      const shown = Math.min(player.cards, HAND_SIZE);
+      const shown = Math.min(player.cards, MAX_BACKS);
       const signature = `backs:${shown}`;
       if (node.backs.dataset.key !== signature) {
         node.backs.dataset.key = signature;
@@ -640,9 +651,9 @@ export class Big2View {
     n.passBtn.disabled = !yours || !view.trick;
     n.hintBtn.disabled = !yours;
     n.comboLabel.textContent = !cards.length
-      ? (this.isFirstLeadPending() ? 'Your lead — include 3♦' : '')
+      ? (this.isFirstLeadPending() ? `Your lead — include ${cardName(view.leadMustInclude)}` : '')
       : legal ? describeCombo(combo)
-      : needsThreeDiamond ? `${describeCombo(combo)} — must include 3♦`
+      : needsThreeDiamond ? `${describeCombo(combo)} — must include ${cardName(view.leadMustInclude)}`
       : combo ? `${describeCombo(combo)} — does not beat it`
       : 'Not a combination';
   }
@@ -735,7 +746,6 @@ export class Big2View {
     const view = this.view;
     const table = this.nodes.table;
     const felt = this.nodes.felt;
-    const N = view.you.hand.length; // HAND_SIZE, pre-shuffle
 
     // Belt and suspenders alongside .is-dealing's own opacity:0/pointer-events:none
     // (see big2.css): disable every control outright rather than trust opacity
@@ -798,12 +808,15 @@ export class Big2View {
     const handRowRect = this.nodes.handInner.getBoundingClientRect();
     const gather = offsetOf({ left: handRowRect.left, width: handRowRect.width, top: handRowRect.top, height: handRowRect.height });
 
-    const seatOrder = [
-      { node: this.nodes.seatRight, key: 'right' },
-      { node: this.nodes.seatTop, key: 'top' },
-      { node: this.nodes.seatLeft, key: 'left' },
-    ].map((s) => ({ ...s, children: [...s.node.backs.children], rects: [...s.node.backs.children].map((c) => c.getBoundingClientRect()) }));
-    const backWidth = (seatOrder[0].children[0] ?? this.nodes.seatRight.backs).getBoundingClientRect().width || deckWidth;
+    // Dealing order round the table; a three-seat deal has nobody across, and
+    // its hands are uneven, so each seat carries its own count.
+    const seats = [['right', this.nodes.seatRight], ['top', this.nodes.seatTop], ['left', this.nodes.seatLeft]]
+      .filter(([slot]) => this.seatForSlot(slot) !== null)
+      .map(([slot, node]) => {
+        const children = [...node.backs.children];
+        return { slot, count: view.players[this.seatForSlot(slot)].cards, dealt: 0, children, rects: children.map((c) => c.getBoundingClientRect()) };
+      });
+    const backWidth = (seats[0].children[0] ?? this.nodes.seatRight.backs).getBoundingClientRect().width || deckWidth;
 
     const STAGGER = 35;
     const FLIGHT = 210;
@@ -811,27 +824,29 @@ export class Big2View {
     const backScale = backWidth / deckWidth;
     const gatherFlyers = [];
     let selfCount = 0;
-    const opponentCounts = [0, 0, 0];
 
-    const launchOpponent = (idx) => {
-      const seat = seatOrder[idx];
-      const slot = Math.min(opponentCounts[idx], seat.rects.length - 1);
+    const launchOpponent = (seat) => {
+      const slot = Math.min(seat.dealt, seat.rects.length - 1);
       const flyer = cardElement(null, { faceDown: true, ...BOLD });
       flyer.classList.add('b2-dealer__flyer');
       dealer.append(flyer);
       const { tx, ty } = offsetOf(seat.rects[slot]);
       flyTo(flyer, { tx, ty, ts: backScale, dur: FLIGHT });
-      const revealAt = opponentCounts[idx];
+      const revealAt = seat.dealt;
       (async () => {
         await race(FLIGHT);
         if (revealAt < seat.children.length) seat.children[revealAt].style.opacity = '1';
         flyer.remove();
       })();
-      opponentCounts[idx] += 1;
+      seat.dealt += 1;
     };
 
     const order = [];
-    for (let round = 0; round < N; round++) order.push('self', 'right', 'top', 'left');
+    const rounds = Math.max(view.you.hand.length, ...seats.map((s) => s.count));
+    for (let round = 0; round < rounds; round++) {
+      if (round < view.you.hand.length) order.push('self');
+      for (const s of seats) if (round < s.count) order.push(s);
+    }
 
     for (let i = 0; i < order.length; i++) {
       if (skipped) break;
@@ -845,7 +860,7 @@ export class Big2View {
         gatherFlyers.push(flyer);
         flyTo(flyer, { tx: gather.tx, ty: gather.ty, tr: -8, ts: selfScale, dur: FLIGHT });
       } else {
-        launchOpponent(seat === 'right' ? 0 : seat === 'top' ? 1 : 2);
+        launchOpponent(seat);
       }
       if (i < order.length - 1) await race(STAGGER);
     }
@@ -855,7 +870,7 @@ export class Big2View {
     await race(150);
     if (skipped) return finish();
 
-    // All 13 of your flyers sit stacked at the hand's centre; fan them out
+    // All of your flyers sit stacked at the hand's centre; fan them out
     // together into the real, already-sorted hand underneath in one leg.
     for (let i = 0; i < gatherFlyers.length && i < handRects.length; i++) {
       const flyer = gatherFlyers[i];
@@ -873,7 +888,7 @@ export class Big2View {
   }
 
   /** Full-screen result card: every seat's cards left and chip change, bankroll after. */
-  showResult({ title, win, deltaText, rows, lines, onAgain, onLeave, againLabel, immediate = false, extraLabel, onExtra }) {
+  showResult({ title, win, deltaText, rows, lines, onAgain, onLeave, againLabel, immediate = false }) {
     const rowsEl = el('div.b2-result__rows',
       ...rows.map((r) => el('div', { class: `b2-result__row${r.isWinner ? ' is-winner' : ''}` },
         el('span.b2-result__name', String(r.name ?? '')),
@@ -890,13 +905,10 @@ export class Big2View {
       el('div', { class: `b2-result__big-delta ${win ? 'is-win' : 'is-loss'}` }, deltaText),
     );
     const nextBtn = el('button.btn.btn--primary', { type: 'button', onclick: (e) => { e.stopPropagation(); overlay.remove(); onAgain?.(); } }, againLabel);
-    const extraBtn = extraLabel && onExtra
-      ? el('button.btn', { type: 'button', onclick: (e) => { e.stopPropagation(); overlay.remove(); onExtra(); } }, extraLabel)
-      : null;
     const leaveBtn = el('button.btn', { type: 'button', onclick: (e) => { e.stopPropagation(); overlay.remove(); onLeave?.(); } }, 'Leave');
     // F4: every hand is revealed face up in place, but the sheet and its
     // dimmed backdrop were sitting right on top of the seats — this toggle
-    // collapses the card to a slim bar (result + Next hand) docked over the
+    // collapses the card to a slim bar (result + primary button) docked over the
     // HUD, which big2.css keeps clear of every seat plate and revealed card
     // at every viewport this table supports, and clears the backdrop so the
     // felt underneath is genuinely visible, not just technically undestroyed.
@@ -908,7 +920,7 @@ export class Big2View {
       head,
       rowsEl,
       el('ul.b2-result__lines', ...lines.map((line) => el('li', { html: line }))),
-      el('div.btn-row', { style: 'justify-content:center' }, nextBtn, extraBtn, leaveBtn),
+      el('div.btn-row', { style: 'justify-content:center' }, nextBtn, leaveBtn),
       toggleBtn,
     );
     const overlay = el('div.b2-overlay', card);
@@ -916,9 +928,9 @@ export class Big2View {
       overlay.classList.toggle('is-collapsed', collapsed);
       toggleBtn.textContent = collapsed ? 'Show result' : 'Show table';
     }
-    // Tapping the collapsed bar anywhere restores the sheet; Next hand's own
-    // handler already stops the click reaching here, so it still just plays
-    // the next hand instead of re-expanding first.
+    // Tapping the collapsed bar anywhere restores the sheet; the primary
+    // button's own handler stops the click reaching here, so it still acts
+    // instead of re-expanding first.
     card.addEventListener('click', () => { if (overlay.classList.contains('is-collapsed')) setCollapsed(false); });
     this.root.append(overlay);
     clearTimeout(this.resultTimer);

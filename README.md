@@ -31,10 +31,10 @@ The whole app is ES modules served as-is. That's why it installs straight from G
 
 | Game | Status |
 | --- | --- |
-| **Dou Di Zhu** 斗地主 | Single player and local multiplayer |
-| **Big Two** 锄大地 | Single player |
-| **Blackjack** (American and Malaysian Ban Luck) | Single player |
-| **Texas Hold'em** | Single player against five bots, and online rooms |
+| **Dou Di Zhu** 斗地主 | Single player, and rooms for three |
+| **Big Two** 锄大地 | Single player, and rooms for three or four |
+| **Blackjack** (American and Malaysian Ban Luck) | Single player, and Ban Luck rooms for a banker and four |
+| **Texas Hold'em** | Single player against five bots, and rooms for two to six |
 | Niu Niu 牛牛 | Planned |
 
 The Dou Di Zhu bots come in seven strengths, from Novice to Grandmaster, one per table. They see only what a player at that seat would see: a stronger bot judges better, it never gets more information. Each game keeps its own Elo rating. The win rates, the chip economy and the loss caps are measured and explained in the [design notes](docs/DESIGN.md).
@@ -57,12 +57,14 @@ Everyone on the same Wi-Fi, joined by a five-character code. One machine hosts:
 node server/server.js
 ```
 
-It prints a `http://192.168.x.x:8787` address. Everyone opens that address, picks **Local multiplayer → Join room**, and types the code the host reads out. The host sets the pot, the starting stack, the base multiplier, the hand ceiling and how many of the three seats people take. Bots fill the rest.
+It prints a `http://192.168.x.x:8787` address. Everyone opens that address, picks **Local multiplayer → Join room**, and types the code the host reads out. The room page shows the players on one side and the settings on the other. The host can change the game, the table, the bots and the starting coins there at any time except mid-hand, and everyone comes back to that page after each match. Anyone who joins takes a free seat.
+
+Bots fill the seats nobody takes. In Ban Luck and Texas Hold'em the host can leave those seats empty instead; Ban Luck still gets a house banker if nobody takes the box. Big Two seats four with 13 cards each, or three with either 17 each (the leftover card is discarded or goes to the 3♦ holder) or 13 each (one hand of 13 is set aside unseen).
 
 The host is authoritative: it shuffles, runs the bots, validates every move against the same rules module the browser uses, and sends each seat only that seat's hand. If someone drops mid-hand, a bot takes the seat so the table doesn't stall.
 
 - **The host serves the app as well as the rooms.** A page loaded from GitHub Pages over HTTPS isn't allowed by the browser to open a plain `ws://` connection to a private address, so LAN play needs everyone on the host's own address. The GitHub Pages copy plays through the online server instead ([hosting notes](docs/HOSTING.md#online-play)).
-- **A room deals its own coins.** Single player is a persistent purse of chips with an Elo attached. A room's money is temporary: dealt out when the room opens, gone when it closes, never touching anyone's purse. The host picks **silver** for a quick game (a pot of 10) or **gold** for a heavy one (a pot of 1,000). The stack follows the pot at 25× until the host types a stack of their own.
+- **A room deals its own coins.** Single player is a persistent purse of chips with an Elo attached. A room's money is temporary: dealt out when the room opens, gone when it closes, never touching anyone's purse. Every game suggests the same starting stack, 1,000 silver, and works its stakes out from whatever stack the host picks ([the table](docs/DESIGN.md#room-stakes)).
 - **Nothing here stands for real money.** There are no real currencies in the app, no payments, no transfers, and no way to move a balance off the device. A test keeps it that way.
 
 The WebSocket server is written here (`server/ws.js`, about 230 lines) rather than pulled from npm, so hosting needs no install and there's no dependency tree to audit.
@@ -87,10 +89,10 @@ The default ("classic") rule set, no house variations.
 <details>
 <summary><b>Big Two</b> 锄大地</summary>
 
-52 cards, no jokers, four players, 13 each. No bidding and no bottom cards: everyone plays their own hand from the deal.
+52 cards, no jokers, four players, 13 each (online rooms also have two three-player tables). No bidding and no bottom cards: everyone plays their own hand from the deal.
 
 - `3 < 4 < … < K < A < 2`; suits only ever break a tie, ranked `♦ < ♣ < ♥ < ♠`.
-- Whoever holds the 3♦ leads the first trick and must include it in that lead.
+- Whoever holds the 3♦ leads the first trick and must include it in that lead. If a three-player deal leaves the 3♦ out, the lowest card dealt takes its place.
 - Combinations: single, pair, triple, or a five-card hand. Big Two has no four-card play of its own. Five-card hands rank straight < flush < full house < four of a kind (plus one kicker) < straight flush, regardless of the ranks involved, and ties within a type fall back to suit.
 - Turns go counter-clockwise from you: right, then across, then left. Three passes in a row clear the trick back to whoever is still standing, who leads next with anything they choose.
 - A hand ends the instant a seat empties. Every seat still holding cards pays the winner `cards left × rate`, where rate is the table's pot ÷ 10, flat, with no multiplier.

@@ -107,7 +107,7 @@ export class BjOnlineView {
    * @param {{root: HTMLElement,
    *   meta: {lobbyName: string, currency: string, bankroll: number},
    *   handlers: {onRun?: Function, onHit?: Function, onStand?: Function, onOpen?: Function,
-   *     onBet?: Function, onLeave?: Function}}} options
+   *     onLeave?: Function}}} options
    */
   constructor({ root, meta, handlers }) {
     this.root = root;
@@ -117,7 +117,6 @@ export class BjOnlineView {
     this.painted = false;
     this.flashTimer = null;
     this.resultTimer = null;
-    this.betStepper = null;
     this.teardownFullscreen = null;
     this.turnCue = null;
     this.nodes = {};
@@ -327,7 +326,10 @@ export class BjOnlineView {
     const you = view.you ?? {};
     let text;
     if (view.phase === 'settled') text = 'Waiting for the next deal';
-    else if (view.phase === 'banker') {
+    else if (view.seat >= 1 && !view.seats?.[view.seat - 1]) {
+      // Nothing was dealt to this seat, so there are no buttons to explain it.
+      text = this.meta.bankroll < 1 ? 'Out of coins' : 'You join from the next hand';
+    } else if (view.phase === 'banker') {
       if (view.seat === 0) text = you.openable?.length ? 'Open a hand, or hit to draw' : 'Hit to draw, or wait for a hand to open';
       else text = 'The banker is opening hands';
     } else if (view.seat >= 1 && view.activeSeat === view.seat) text = 'Your turn';
@@ -363,9 +365,9 @@ export class BjOnlineView {
 
   /**
    * Result card: every seat's outcome and chip change.
-   * rows: [{ name, isBanker, result, delta, isMine }]; betControl: { min, max, value }.
+   * rows: [{ name, isBanker, result, delta, isMine }].
    */
-  showResult({ title, win, deltaText, rows, lines, betControl, onAgain, againLabel, extraLabel, onExtra, onLeave, immediate = false }) {
+  showResult({ title, win, deltaText, rows, lines, onAgain, againLabel, onLeave, immediate = false }) {
     const signed = (delta) => `${delta > 0 ? '+' : delta < 0 ? '−' : ''}${this.money(Math.abs(delta))}`;
     const rowsEl = el('div.b2-result__rows',
       ...rows.map((r) => el('div', { class: `b2-result__row${r.isMine ? ' is-winner' : ''}` },
@@ -380,14 +382,7 @@ export class BjOnlineView {
       el('h2', { class: `b2-result__title ${tone}` }, title),
       el('div', { class: `b2-result__big-delta ${tone}` }, deltaText),
     );
-    const bet = betControl
-      ? createBetStepper({ ...betControl, money: (v) => this.money(v), onChange: (amount) => this.handlers.onBet?.(amount) })
-      : null;
-    this.betStepper = bet;
     const nextBtn = el('button.btn.btn--primary', { type: 'button', onclick: (e) => { e.stopPropagation(); overlay.remove(); onAgain?.(); } }, againLabel);
-    const extraBtn = extraLabel && onExtra
-      ? el('button.btn', { type: 'button', onclick: (e) => { e.stopPropagation(); overlay.remove(); onExtra(); } }, extraLabel)
-      : null;
     const leaveBtn = el('button.btn', { type: 'button', onclick: (e) => { e.stopPropagation(); overlay.remove(); onLeave?.(); } }, 'Leave');
     // Same collapse as Big Two's sheet: the opened hands sit under it, so a
     // phone can fold it to a slim bar and read the felt.
@@ -399,8 +394,7 @@ export class BjOnlineView {
       head,
       rowsEl,
       el('ul.b2-result__lines', ...(lines ?? []).map((line) => el('li', { html: line }))),
-      bet,
-      el('div.btn-row', { style: 'justify-content:center' }, nextBtn, extraBtn, leaveBtn),
+      el('div.btn-row', { style: 'justify-content:center' }, nextBtn, leaveBtn),
       toggleBtn,
     );
     const overlay = el('div.b2-overlay', card);
@@ -418,13 +412,7 @@ export class BjOnlineView {
     return overlay;
   }
 
-  /** The bet the host holds for me, pushed into the result sheet's stepper if one is up. */
-  setBet(value) {
-    this.betStepper?.setValue(value);
-  }
-
   destroy() {
-    this.betStepper = null;
     clearTimeout(this.resultTimer);
     clearTimeout(this.flashTimer);
     this.teardownFullscreen?.();

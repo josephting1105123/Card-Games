@@ -13,7 +13,7 @@
  * stamp by hand.
  */
 
-const CACHE = 'card-games-c160630647ad';
+const CACHE = 'card-games-e38a512c8ac4';
 
 const PRECACHE = [
   './',
@@ -68,6 +68,8 @@ const PRECACHE = [
   './src/ui/handdrag.js',
   './src/ui/holdem.js',
   './src/ui/lan.js',
+  './src/ui/roompage.js',
+  './src/ui/roomsettings.js',
   './src/ui/screens.js',
   './src/ui/solo.js',
   './src/ui/tableview.js',

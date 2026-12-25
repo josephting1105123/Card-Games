@@ -566,7 +566,6 @@ button.bj-box.is-openable:hover .bj-box__open { background: var(--red-hover); }
 .bj-lobby-bet { margin: 12px 0 0; }
 .bj-lobby-bet .bj-bet-row { margin: 0; }
 
-.seat-list__bet { color: var(--text-secondary); font-variant-numeric: lining-nums tabular-nums; }
 
 .bj-result__tag { color: var(--text-tertiary); }
 

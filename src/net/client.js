@@ -96,7 +96,6 @@ export class LanClient {
   createRoom(name, settings) { this.send({ t: C2S.CREATE, name, settings }); }
   joinRoom(code, name) { this.send({ t: C2S.JOIN, code, name }); }
   updateSettings(settings) { this.send({ t: C2S.SETTINGS, settings }); }
-  setHumanSeats(humanSeats) { this.send({ t: C2S.SEAT_FILL, humanSeats }); }
   start() { this.send({ t: C2S.START }); }
   again() { this.send({ t: C2S.AGAIN }); }
   bid(value) { this.send({ t: C2S.BID, value }); }

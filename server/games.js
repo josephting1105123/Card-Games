@@ -149,10 +149,12 @@ const bigTwo = {
   id: 'big2',
   seats: 4,
   skillByName: big2SkillByName,
-  createGame({ seed, players }) {
+  createGame({ seed, players, settings }) {
     const state = big2.createGame({
       seed,
       players: players.map((p) => ({ name: p.name, isHuman: !p.isBot, skill: p.skill })),
+      handSize: settings.big2Table === 'three17' ? 17 : 13,
+      leftover: settings.big2Leftover,
     });
     // The engine keeps only name/isHuman/skill; the room settles chips by id.
     players.forEach((p, seat) => { state.players[seat].id = p.id; });
@@ -202,7 +204,7 @@ const bigTwo = {
     const rows = [];
     let paidTotal = 0;
     let anyCapped = false;
-    for (let seat = 0; seat < this.seats; seat++) {
+    for (let seat = 0; seat < state.players.length; seat++) {
       const player = state.players[seat];
       const bankroll = room.chips.get(player.id) ?? settings.startingChips;
       const won = seat === state.winner;
@@ -265,7 +267,9 @@ const blackjack = {
     const seats = [];
     for (let i = 0; i < 4; i++) {
       const player = players[i + 1];
-      if (player.isBot) {
+      if (player.empty) {
+        seats.push(null);
+      } else if (player.isBot) {
         seats.push({ isHuman: false, name: player.name });
       } else if ((player.chips ?? 0) < 1) {
         seats.push(null); // out of chips: sits the hand out
@@ -283,7 +287,7 @@ const blackjack = {
       limits,
       // dealtHuman: a seat dealt to a bot (its member was away) stays the house's for the hand,
       // so a resume cannot swap a bot-sized bet or a declined Run for the member's own.
-      players: players.map((p) => ({ id: p.id, name: p.name, isBot: p.isBot, dealtHuman: !p.isBot })),
+      players: players.map((p) => ({ id: p.id, name: p.name, isBot: p.isBot, dealtHuman: !p.isBot, empty: !!p.empty })),
     };
   },
   seatOnTurn(state) {
@@ -474,8 +478,8 @@ const blackjack = {
     // A player with no chips sat the hand out, but still needs a row: without one their
     // client never shows a result, and if they are the host nobody can deal again.
     state.round.players.forEach((p, i) => {
-      if (p) return;
       const player = state.players[i + 1];
+      if (p || player.empty) return;
       rows.push({
         row: {
           seat: i + 1,
@@ -514,8 +518,6 @@ const holdem = {
   seats: 6,
   skillByName: holdemSkillByName,
   rebuyBots: true,
-  // The engine cannot deal to fewer than two funded seats; rooms.js refuses the deal instead of resetting.
-  canDeal: (players) => players.filter((p) => p.chips > 0).length >= 2,
   createGame({ seed, players, settings, previous, lastHoldemButton }) {
     const seats = players.map((p) => ({
       name: p.name,
@@ -537,6 +539,8 @@ const holdem = {
     players.forEach((p, seat) => {
       state.players[seat].id = p.id;
       state.players[seat].dealtHuman = !p.isBot;
+      // An empty chair has no stack, so the engine already sits it out.
+      if (p.empty) state.players[seat].empty = true;
     });
     return state;
   },
@@ -548,6 +552,7 @@ const holdem = {
     const view = holdemEngine.seatView(state, seat);
     // A member resumed into a seat a bot was dealt holds no controls for the hand.
     if (!state.players[seat].isHuman) view.legal = null;
+    state.players.forEach((p, i) => { if (p.empty) view.players[i].empty = true; });
     return view;
   },
   isBot: (player) => !player.isHuman,
@@ -584,8 +589,8 @@ const holdem = {
       delta: result.net[seat],
       chips: p.stack,
       won: result.net[seat] > 0,
-    }));
-    const changes = state.players.map((p) => [p.id, p.stack]);
+    })).filter((row) => !state.players[row.seat].empty);
+    const changes = state.players.filter((p) => !p.empty).map((p) => [p.id, p.stack]);
     return {
       frame: { t: S2C.RESULT, game: 'texas', rows, pots: result.pots, uncontested: !!result.uncontested },
       changes,

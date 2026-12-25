@@ -473,43 +473,161 @@ button.tile:active,
 .input--code { font-size: 24px; letter-spacing: 0.18em; text-align: center; }
 .switch-row { display: flex; align-items: center; gap: 10px; font-size: 15px; }
 
-.room-code {
-  font-family: var(--font-display);
-  font-size: clamp(34px, 7.5vw, 56px); letter-spacing: 0.2em; font-weight: 800;
+/* --- room page ------------------------------------------------------------ */
+
+.rp {
+  padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+/* Focusing with the keyboard scrolls a control clear of the sticky bar. */
+.rp :is(button, input, select) { scroll-margin: 80px 0 120px; }
+.rp [hidden], .rs [hidden] { display: none !important; }
+.rp-card {
+  background: var(--stock); border: 1px solid var(--hairline); border-radius: var(--r-ui);
+  box-shadow: var(--shadow-paper);
+}
+.rp-top { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; padding: 14px 20px; margin-bottom: 14px; }
+.rp-code small { display: block; font: 700 12.5px/1 var(--font-display); color: var(--text-tertiary); margin-bottom: 6px; }
+.rp-code__value {
+  font: 800 38px/1 var(--font-display); letter-spacing: 0.16em; color: var(--red-deep);
   font-variant-numeric: tabular-nums;
-  color: var(--red-deep); text-align: center; padding: 14px 0 6px;
 }
-.room-url { text-align: center; color: var(--text-tertiary); font-size: 15px; word-break: break-word; line-height: 1.6; }
-
-/* The invite URL takes the whole row; the share button sits beside it when
-   there is room and drops underneath when there is not. */
-.invite-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 4px; }
-.invite-row .input { flex: 1 1 260px; min-width: 0; box-sizing: border-box; text-overflow: ellipsis; }
-.invite-row .btn { flex: 0 0 auto; }
-
-.seat-list { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 0; border-top: 1px solid var(--hairline); }
-.seat-list li {
-  display: flex; align-items: center; gap: 10px; padding: 9px 4px; border-radius: 0;
-  background: transparent; border: 0; border-bottom: 1px solid var(--hairline); font-size: 15px;
+.rp-link {
+  flex: 1; min-width: 0; font: inherit; font-size: 14px; color: var(--text-tertiary);
+  background: none; border: 0; padding: 8px 4px; text-overflow: ellipsis;
 }
-.seat-list .is-host { color: var(--red-deep); font-weight: 700; }
-.seat-list__chips { color: var(--text-secondary); font-weight: 700; font-variant-numeric: tabular-nums; }
-/* Compact so a row with a name, chips and an action still fits an 844px phone. */
-.seat-list .btn--small, .page .seat-list .btn--small { font-size: 13px; padding: 4px 10px; min-height: 0; line-height: 1.3; white-space: nowrap; flex: 0 0 auto; }
-.seat-heading { margin: 18px 0 0; font-size: 14px; font-weight: 700; color: var(--text-tertiary); }
-.seat-heading + .seat-list, .seat-heading + .game-pick { margin-top: 6px; }
+.rp-address { flex: 1 1 260px; margin: 0; font-size: 14px; color: var(--text-tertiary); overflow-wrap: anywhere; }
 
-.game-pick { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
-.game-pick__btn {
-  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 12px;
-  font: inherit; font-size: 15px; text-align: left; color: var(--ink);
-  background: var(--panel); border: 1px solid var(--hairline-strong); border-radius: var(--r-md); cursor: pointer;
+.rp-grid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+.rp-panel { padding: 18px 20px; min-width: 0; }
+.rp-head {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
+  margin: 0 0 12px; font-size: 19px; color: var(--red-deep);
 }
-.game-pick__btn small { font-size: 13px; color: var(--text-tertiary); }
-.game-pick__btn:hover:not(:disabled) { background: var(--red-tint); }
-/* The current game is disabled (nothing to switch to) but must not look greyed out. */
-.game-pick__btn[aria-pressed="true"] { background: var(--red); border-color: var(--red); color: var(--on-red); opacity: 1; cursor: default; }
-.game-pick__btn[aria-pressed="true"] small { color: var(--on-red); }
+.rp-head span { font: 400 14px var(--font); letter-spacing: 0; color: var(--text-tertiary); text-align: right; }
+.rp-head--more { margin-top: 18px; }
+.rp-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.rp-seat {
+  display: flex; align-items: center; gap: 12px; min-height: 62px; padding: 8px 12px;
+  border: 1px solid var(--hairline); border-radius: var(--r-lg); background: var(--white);
+}
+.rp-seat.is-you { border-color: var(--red); box-shadow: inset 0 0 0 1px var(--red); }
+.rp-seat.is-free { border-style: dashed; border-color: var(--hairline-strong); background: none; }
+.rp-av {
+  flex: none; width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center;
+  border: 1px solid var(--red); background: var(--red); color: var(--on-red); font: 800 16px var(--font-display);
+}
+.is-free .rp-av { background: none; border: 1px dashed var(--hairline-strong); color: var(--text-tertiary); }
+.rp-who { flex: 1; min-width: 0; line-height: 1.3; }
+.rp-name { display: block; overflow-wrap: anywhere; }
+.rp-name b { font-family: var(--font-display); }
+.rp-who small { display: block; font-size: 13.5px; color: var(--text-tertiary); overflow-wrap: anywhere; }
+.rp-tag {
+  display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: var(--r-pill);
+  background: var(--red-tint); color: var(--red-hover); font: 700 12px/1.5 var(--font-display);
+}
+.page .rp-act { flex: none; padding: 5px 14px; font-size: 14px; white-space: nowrap; }
+.rp .bj-lobby-bet { margin-top: 12px; }
+.page .rp .bj-bet-step__btn { min-width: 44px; }
+
+.rp-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 12px 20px; margin-top: 14px;
+  position: sticky; bottom: calc(8px + env(safe-area-inset-bottom)); z-index: var(--z-hud);
+}
+.rp-bar__what { flex: 1 1 160px; min-width: 0; line-height: 1.35; }
+.rp-bar__what b { display: block; font-family: var(--font-display); }
+.rp-bar__what small { display: block; font-size: 14px; color: var(--text-tertiary); }
+.rp-bar p { margin: 0; font-size: 14px; line-height: 1.4; }
+.rp-notice, .rp-blocked { color: var(--danger); max-width: 40ch; }
+.rp-notice:empty { display: none; }
+.rp-waiting { color: var(--text-secondary); max-width: 46ch; }
+
+/* --- room settings (create form and room page) ----------------------------- */
+
+.rs-controls { border: 0; margin: 0; padding: 0; min-width: 0; }
+.rs-field { margin-top: 16px; }
+.rs-field:first-child { margin-top: 0; }
+.rs-label { margin: 0 0 6px; font: 700 14px var(--font-display); color: var(--text-secondary); }
+.rs-grid { display: grid; gap: 6px; }
+.rs-grid--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.rs-grid--4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.rs-btn {
+  display: flex; flex-direction: column; justify-content: center; align-items: flex-start;
+  min-height: 46px; min-width: 0; padding: 7px 12px; text-align: left; cursor: pointer;
+  font: 700 15px/1.25 var(--font-display); color: var(--ink);
+  background: var(--white); border: 1px solid var(--hairline-strong); border-radius: var(--r-lg);
+}
+.rs-grid--4 .rs-btn { align-items: center; text-align: center; padding: 7px 4px; font-variant-numeric: tabular-nums; }
+.rs-btn small { font: 400 13px/1.3 var(--font); color: var(--text-tertiary); }
+.rs-btn:hover:not(:disabled) { background: var(--red-tint); }
+.rs-btn[aria-pressed="true"], .rs-btn[aria-pressed="true"]:hover:not(:disabled) {
+  background: var(--red); border-color: var(--red); color: var(--on-red);
+}
+.rs-btn[aria-pressed="true"] small { color: var(--on-red); }
+.rs-controls:disabled .rs-btn { cursor: default; opacity: 0.65; }
+.rs-sub { margin-left: 14px; padding-left: 12px; border-left: 2px solid var(--red); }
+.rs-select, .rs-other { width: 100%; min-height: 44px; }
+.rs-other { margin-top: 6px; }
+.rs-hint { margin: 6px 0 0; font-size: 13.5px; line-height: 1.4; color: var(--text-tertiary); }
+.rs-ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.rs-ask span { flex: 1 1 100%; font: 700 15px var(--font-display); color: var(--red-deep); }
+.rs-resetall { margin-top: 10px; }
+.rs-summary { margin: 0; }
+.rs-summary div { padding: 9px 0; border-bottom: 1px solid var(--hairline); }
+.rs-summary div:last-child { border-bottom: 0; }
+.rs-summary dt { font: 700 14px var(--font-display); color: var(--text-secondary); }
+.rs-summary dd { margin: 2px 0 0; }
+
+@media (max-width: 760px) {
+  .rp-grid { grid-template-columns: minmax(0, 1fr); }
+  .rp-top { justify-content: space-between; padding: 12px 16px; }
+  .rp-code__value { font-size: 30px; }
+  .rp-panel { padding: 16px; }
+  .rp-bar { padding: 10px 14px; }
+  /* A refusal takes its own line above, so Deal stays put beside the game. */
+  .rp-bar .rp-notice, .rp-bar .rp-blocked { order: -1; flex: 1 0 100%; max-width: none; }
+  /* The link is out of the way on a phone, but focusing it (keyboard, or the
+     share fallback) brings it onto its own row. */
+  .rp-link:not(:focus) { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); }
+  .rp-link:focus { flex: 1 0 100%; order: 3; }
+  .rp-address { order: 3; }
+}
+/* Phone landscape: little height, so the way out, the code and the bar each
+   take one thin row and the seats get the screen. */
+@media (max-height: 480px) {
+  .page:has(> .rp) { padding-top: 6px; }
+  .rp { display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; }
+  .rp :is(button, input, select) { scroll-margin: 70px 0 60px; }
+  .page .rp .back-link { flex: none; min-height: 40px; margin: 0; padding: 4px 12px; }
+  .rp-top { flex: 1 1 0; min-width: 0; flex-wrap: nowrap; justify-content: space-between; gap: 10px; padding: 2px 6px 2px 12px; margin: 0; }
+  .rp-code { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+  .rp-code small { margin: 0; font-size: 12px; }
+  .rp-code__value { font-size: 22px; }
+  /* As on a phone: out of the way until something focuses it. */
+  .rp-link:not(:focus) { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); }
+  .rp-link:focus { flex: 1 1 0; order: 0; padding: 4px; }
+  .rp-address { flex: 1 1 0; min-width: 0; order: 0; font-size: 12px; line-height: 1.3; }
+  .page .rp .btn { min-height: 40px; padding: 4px 12px; font-size: 14px; }
+  .rp-grid { flex: 1 0 100%; gap: 8px; margin-top: 6px; }
+  .rp-panel { padding: 8px 10px; }
+  .rp-head { margin-bottom: 4px; font-size: 16px; line-height: 1.3; }
+  .rp-head--more { margin-top: 8px; }
+  .rp-list { gap: 5px; }
+  .rp-seat { min-height: 48px; gap: 10px; padding: 3px 8px; line-height: 1.2; }
+  .rp-av { width: 28px; height: 28px; font-size: 14px; }
+  .rp-who { line-height: 1.2; }
+  .rp-name { font-size: 15px; }
+  .rp-who small { font-size: 12.5px; }
+  .rp .bj-lobby-bet { margin-top: 6px; }
+  .rp .rs-field { margin-top: 8px; }
+  .rp .rs-field:first-child { margin-top: 0; }
+  .rp .rs-label { margin-bottom: 3px; }
+  .rp .rs-btn { min-height: 40px; padding: 3px 10px; }
+  .rp .rs-btn small { font-size: 12px; line-height: 1.2; }
+  .rp-bar { flex: 1 0 100%; gap: 4px 10px; min-height: 44px; padding: 1px 4px 1px 14px; margin-top: 8px; bottom: calc(2px + env(safe-area-inset-bottom)); }
+  .rp-bar__what { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; }
+  .rp-bar__what small { font-size: 13px; }
+  .page .rp .rp-bar .btn { min-height: 40px; padding: 4px 22px; font-size: 16px; }
+}
 
 .notice {
   border: 1px solid var(--hairline-strong); border-radius: var(--r-md); background: var(--panel);

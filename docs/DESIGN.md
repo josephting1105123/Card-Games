@@ -76,6 +76,27 @@ only sends them back — the earlier threshold of 2,000 handed a player two pots
 which one ordinary landlord hand took most of. Six pots is about a dozen net
 hands at the 400 pot: a stint rather than a sentence.
 
+## Room stakes
+
+Rooms, online or on a local network, deal their own coins, and every game suggests
+the same stack: 1,000. The stakes follow from the stack, so the host sets one number.
+
+| Game | Stake | At 1,000 |
+| --- | --- | --- |
+| Dou Di Zhu | base stake, stack ÷ 50 | 20 |
+| Big Two | each card left, stack ÷ 100 | 10 |
+| Ban Luck | bets from stack ÷ 50 to ten times that | 20 to 200 |
+| Texas Hold'em | big blind, stack ÷ 100; small blind half of it | 5/10 |
+
+They used to be stack ÷ 25 in Dou Di Zhu, and the same stack lasted very different
+lengths of time in different games. Over 150 bot hands each, the median Dou Di Zhu
+hand moved 16% of a farmer's stack and 32% of the landlord's, while the median
+Big Two loser paid 1.2%. The numbers above bring those to 8%, 16% and 3%.
+
+Changing the starting coins in an open room resets everyone to the new stack, and
+the page asks first if anyone has won or lost anything. No other setting touches
+the coins people hold.
+
 ## How the bots scale
 
 The bot only ever sees a seat view: its own hand, everyone's card counts, the

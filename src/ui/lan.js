@@ -10,21 +10,19 @@
  */
 
 import { DEFAULT_ROOM_CURRENCY, formatMoney } from '../core/currency.js';
-import { SKILLS as BIG2_SKILLS } from '../games/big2/ai.js';
 import { classify } from '../games/big2/rules.js';
-import { SKILLS as DDZ_SKILLS } from '../games/doudizhu/ai.js';
-import { SKILLS as HOLDEM_SKILLS } from '../games/holdem/ai.js';
-import { GAMES, gameById } from '../games/registry.js';
 import { LanClient } from '../net/client.js';
 import { healthUrlFor, onlineSocketUrl } from '../net/config.js';
-import { SETTING_LIMITS, SEATS_BY_GAME, S2C, TEXAS_MIN_STACK, blackjackLimits, defaultSettings, potForStack } from '../net/protocol.js';
-import { formatCode, normaliseCode, parseCode, socketUrlFor } from '../net/roomcode.js';
+import { SEATS_BY_GAME, S2C, defaultSettings } from '../net/protocol.js';
+import { normaliseCode, parseCode, socketUrlFor } from '../net/roomcode.js';
 import { Big2View } from './big2.js';
-import { BjOnlineView, createBetStepper } from './bjonline.js';
+import { BjOnlineView } from './bjonline.js';
 import { HoldemView } from './holdem.js';
+import { createRoomPage } from './roompage.js';
+import { createSettingsPanel, holdemBlinds } from './roomsettings.js';
 import { TableView } from './tableview.js';
 import { wordmark } from './screens.js';
-import { announce, button, clear, el, field, numberInput, select, wait } from './dom.js';
+import { announce, button, clear, el, field, wait } from './dom.js';
 
 const NAME_KEY = 'card-games.lan-name';
 // sessionStorage, not localStorage: the token is one seat in one room for this
@@ -48,6 +46,8 @@ const KEEP_ALIVE_MS = 4 * 60_000;
 const RESUME_REPLY_MS = 6_000;
 // Close code the host uses when a second socket resumes the same seat.
 const REPLACED_CLOSE_CODE = 4000;
+// How long a refusal stays in the room page's bar.
+const NOTICE_MS = 5_000;
 
 function storedName() {
   try {
@@ -125,24 +125,9 @@ function cleanBjRow(row) {
   };
 }
 
-function skillsFor(game) {
-  if (game === 'texas') return HOLDEM_SKILLS;
-  return game === 'big2' ? BIG2_SKILLS : DDZ_SKILLS;
-}
-
-/** A Hold'em room's blinds: the pot is the big blind, the small blind is half of it (at least 1). */
-function holdemBlinds(pot) {
-  return { small: Math.max(1, Math.floor(pot / 2)), big: pot };
-}
-
 /** Any game the host knows by id; an unknown one plays as Dou Di Zhu. */
 function knownGame(id) {
   return Object.hasOwn(SEATS_BY_GAME, id) ? id : 'doudizhu';
-}
-
-/** The games a room can be made for, in the order the registry lists them. */
-function onlineGames() {
-  return GAMES.filter((g) => g.online);
 }
 
 export function renderLan(app, root, params = {}) {
@@ -150,7 +135,7 @@ export function renderLan(app, root, params = {}) {
   new LanScreens(app, root, session, params).start();
 }
 
-class LanScreens {
+export class LanScreens {
   constructor(app, root, session, params) {
     this.app = app;
     this.root = root;
@@ -173,8 +158,17 @@ class LanScreens {
     // Set on every new socket so the first VIEW after (re)connecting redraws the
     // standing play, which the trick display cannot recover from the VIEW alone.
     this.needSync = false;
-    this.lastResult = null;
     this.resultOverlay = null;
+    // The hand whose result sheet is up, and the one closed with "Back to
+    // room": frames for either must not redraw the felt. The second survives a
+    // reload through the resume record.
+    this.sheetHand = null;
+    this.dismissedHand = null;
+    // Stands in for RESULT.hand against a server that does not send it.
+    this.viewHand = null;
+    this.roomPage = null;
+    this.createPanel = null;
+    this.noticeTimer = null;
     this.onResize = null;
     this.keepAlive = null;
     this.left = false;
@@ -231,6 +225,11 @@ class LanScreens {
   }
 
   shell(...children) {
+    // Every full screen replaces both the table and the room page.
+    this.dropRoomPage();
+    this.dropTable();
+    this.createPanel?.destroy();
+    this.createPanel = null;
     clear(this.root);
     this.root.append(
       el('header.topbar',
@@ -275,8 +274,8 @@ class LanScreens {
           el('h2.tile__name', 'Create a room'),
           el('p.tile__tag', 'You are the host'),
           el('p.tile__desc', this.online
-            ? 'Pick the seats and the starting coins, then share the invite link.'
-            : 'Pick the seats and the starting coins, then read out the code.'),
+            ? 'Pick the game and the starting coins, then share the invite link.'
+            : 'Pick the game and the starting coins, then read out the code.'),
         ),
         el('button.tile', { type: 'button', onclick: () => this.renderJoin() },
           el('h2.tile__name', 'Join a room'),
@@ -322,6 +321,7 @@ class LanScreens {
       status.textContent = 'Connecting…';
       this.dropTable();
       this.room = null;
+      this.dismissedHand = null;
       try {
         const client = await this.connectFresh(this.socketUrl(parsed), status, attempt);
         if (!client) return;
@@ -366,69 +366,16 @@ class LanScreens {
   renderCreate() {
     this.formRun += 1;
     this.reenable = null;
-    const game = this.gameId;
-    const isBig2 = game === 'big2';
-    const isBj = game === 'blackjack';
-    const isTexas = game === 'texas';
-    const seatCount = SEATS_BY_GAME[game];
-    const s = { ...defaultSettings(game) };
     const nameInput = el('input.input', { value: this.name, maxlength: 18, placeholder: 'Your name' });
-    // Seat options, limits and the preview all depend on the game, so a change
-    // rebuilds the form; the typed name is carried over.
-    const gameSelect = select('set-game', onlineGames().map((g) => ({
-      value: g.id,
-      label: `${g.onlineName ?? g.name}${g.nameZh ? ` ${g.nameZh}` : ''}`,
-    })), game);
-    gameSelect.addEventListener('change', () => {
-      this.name = nameInput.value.trim() || this.name;
-      this.gameId = knownGame(gameSelect.value);
-      this.renderCreate();
-    });
-    // Big Two pays a tenth of the pot per card, so a smaller stack would round
-    // the rate down to nothing.
-    const limits = { ...SETTING_LIMITS.startingChips, min: isBig2 ? 100 : isTexas ? TEXAS_MIN_STACK : SETTING_LIMITS.startingChips.min };
-    const chips = numberInput('set-chips', s.startingChips, limits);
-    const preview = el('span.field__hint', '');
-    // The pot is not a second thing to get wrong: it is the stack divided by the
-    // house multiple, so typing one number sets both.
-    const startingChips = () => Math.min(limits.max, Math.max(limits.min, Math.round(Number(chips.value) || 0)));
-    const refreshPreview = () => {
-      const stack = startingChips();
-      const pot = potForStack(game, stack);
-      const head = `Everyone starts with ${formatMoney(stack, DEFAULT_ROOM_CURRENCY)}`;
-      if (isBj) {
-        preview.textContent = `${head} · bets from ${formatMoney(pot, DEFAULT_ROOM_CURRENCY)} to ${formatMoney(pot * 10, DEFAULT_ROOM_CURRENCY)} · the banker covers every seat`;
-        return;
-      }
-      if (isTexas) {
-        const blinds = holdemBlinds(pot);
-        preview.textContent = `${head} · blinds ${formatMoney(blinds.small, DEFAULT_ROOM_CURRENCY, true)}/${formatMoney(blinds.big, DEFAULT_ROOM_CURRENCY, true)}`;
-        return;
-      }
-      preview.textContent = isBig2
-        ? `${head} · each card left in a loser's hand pays ${formatMoney(pot / 10, DEFAULT_ROOM_CURRENCY)}`
-        : `${head} · a landlord win at ×2 moves ${formatMoney(pot * 4, DEFAULT_ROOM_CURRENCY)}`;
-    };
-    chips.addEventListener('input', refreshPreview);
-    const seatOptions = [];
-    for (let humans = 1; humans <= seatCount; humans += 1) {
-      const bots = seatCount - humans;
-      seatOptions.push({
-        value: String(humans),
-        label: bots === 0 ? `${humans} humans` : `${humans} human${humans > 1 ? 's' : ''}, ${bots} bot${bots > 1 ? 's' : ''}`,
-      });
-    }
-    const seats = select('set-seats', seatOptions, String(Math.min(s.humanSeats, seatCount)));
-    const skill = select('set-skill', Object.entries(skillsFor(game)).map(([id, def]) => ({ value: id, label: def.name })), s.botSkill);
-    const skillField = field('Bot strength', skill, 'For any seat a person does not take');
-    // Only worth asking while a bot will actually sit down. The Ban Luck bots
-    // have no skill levels, so the field never shows there.
-    const needsBots = () => !isBj && Number(seats.value) < seatCount;
-    const syncSkill = () => { skillField.hidden = !needsBots(); };
-    seats.addEventListener('change', syncSkill);
-    syncSkill();
     const status = el('p.footnote', '');
-    refreshPreview();
+    // The panel swaps games by itself, so the typed name is never rebuilt.
+    const panel = createSettingsPanel({
+      mode: 'create',
+      settings: { ...defaultSettings(this.gameId), game: this.gameId, currency: DEFAULT_ROOM_CURRENCY },
+      money: (value, compact = false) => formatMoney(Number(value), DEFAULT_ROOM_CURRENCY, compact),
+      onChange: () => {},
+      onGame: (id) => { this.gameId = knownGame(id); },
+    });
 
     const submit = el('button.btn.btn--primary.btn--big', { type: 'button', onclick: () => go() }, 'Open the room');
     const go = async () => {
@@ -441,6 +388,7 @@ class LanScreens {
       status.textContent = 'Starting the room…';
       this.dropTable();
       this.room = null;
+      this.dismissedHand = null;
       try {
         const client = await this.connectFresh(this.socketUrl({ host: null }), status, attempt);
         if (!client) return;
@@ -449,16 +397,9 @@ class LanScreens {
           return;
         }
         status.textContent = 'Opening the room…';
-        const stack = startingChips();
-        client.createRoom(this.name, {
-          game,
-          currency: DEFAULT_ROOM_CURRENCY,
-          pot: potForStack(game, stack),
-          startingChips: stack,
-          humanSeats: Number(seats.value),
-          // A hidden select still holds a value; don't send a choice nobody saw.
-          botSkill: needsBots() ? skill.value : defaultSettings(game).botSkill,
-        });
+        const settings = { currency: DEFAULT_ROOM_CURRENCY, ...panel.value() };
+        this.gameId = knownGame(settings.game);
+        client.createRoom(this.name, settings);
       } catch (error) {
         if (attempt !== this.formRun) return;
         status.textContent = String(error?.message ?? error);
@@ -470,26 +411,21 @@ class LanScreens {
       this.backLink(this.modeName, () => this.renderChoice()),
       el('div.page__head',
         el('h1.page__title', 'Create a room'),
-        el('p.page__sub', 'Pick the game, set the seats and how many coins everyone starts with, then send the invite link. You can switch games between hands.'),
+        el('p.page__sub', 'Pick the game, the table and how many coins everyone starts with, then send the invite link. You can change them between hands.'),
       ),
       this.reachable() ? null : this.notReachable(),
       el('div.card-panel',
         el('div.form-grid',
-          field('Game', gameSelect),
           field('Your name', nameInput),
-          field('Seats', seats, isBj
-            ? 'You take the banker box; bots fill empty seats'
-            : `Bots fill whatever is left of the ${['', 'one', 'two', 'three', 'four', 'five', 'six'][seatCount] ?? seatCount}`),
-          field('Starting coins', chips, 'Room coins only — they never touch your single-player purse'),
-          skillField,
         ),
-        el('p.field__hint.field__hint--block', preview),
+        el('div.btn-row--spaced', panel.node),
         el('div.btn-row.btn-row--spaced',
           submit,
         ),
         status,
       ),
     );
+    this.createPanel = panel;
   }
 
   async connect(url, timeoutMs) {
@@ -580,13 +516,25 @@ class LanScreens {
     this.keepAlive = null;
   }
 
-  /** The small caption in the table's controls row; false when there is no table. */
+  /**
+   * The small caption in the table's controls row, or the room page's bar;
+   * false when neither is showing.
+   */
   setCaption(text) {
     const node = this.table?.nodes?.comboLabel;
-    if (!node) return false;
-    node.textContent = text;
+    if (!node) {
+      if (this.table || !this.roomPage) return false;
+      this.setNotice(text);
+    } else node.textContent = text;
     if (text) announce(text);
     return true;
+  }
+
+  /** The room page's bar; `ms` takes the line down again on its own. */
+  setNotice(text, ms = 0) {
+    clearTimeout(this.noticeTimer);
+    this.roomPage?.setNotice(text);
+    if (text && ms) this.noticeTimer = setTimeout(() => this.roomPage?.setNotice(''), ms);
   }
 
   toast(text) {
@@ -597,6 +545,10 @@ class LanScreens {
         this.table.flashError(text);
         announce(text);
       } else this.setCaption(text);
+      return;
+    }
+    if (this.roomPage) {
+      this.setNotice(text, NOTICE_MS);
       return;
     }
     const node = this.root.querySelector('.footnote');
@@ -621,43 +573,104 @@ class LanScreens {
   }
 
   onRoom(message) {
-    const previousHost = this.room?.hostId;
+    // A table prints the stake it was built with, and one can outlive a coin
+    // change under an open result sheet.
+    if (this.table && message.room.settings?.pot !== this.room?.settings?.pot) this.tableStale = true;
     this.room = message.room;
     this.you = message.you;
     this.session.room = message.room;
     this.reenable = null;
     this.syncRoute();
-    if (message.token) saveResume({ code: message.room.code, token: message.token, url: this.url });
+    if (message.token) saveResume({ code: message.room.code, token: message.token, url: this.url, dismissedHand: this.dismissedHand });
     this.startKeepAlive();
     this.endReconnect();
-    const room = this.room;
-    const seatedNow = room.seats.some((s) => s.id === this.you);
-    // Someone can join between hands, so 'finished' or 'playing' may arrive
-    // before this device has ever been dealt a view. The host can also bench a
-    // player, or a game switch can, while they sit on a result card.
-    if (room.phase === 'lobby' || (!this.view && (room.phase === 'finished' || room.phase === 'playing')) || (!seatedNow && this.table)) {
-      this.dropTable();
-      this.renderRoomLobby();
-    } else if (!this.table) this.renderTable();
+    const playing = this.room.phase === 'playing';
+    // A result sheet stays until its reader closes it or the next hand is
+    // dealt, whatever happens to the room underneath.
+    if (this.sheetHand !== null && !playing) this.updateTableMeta();
+    // Someone can join between hands, so 'finished' may arrive before this
+    // device has ever been dealt a view.
+    else if (this.room.phase === 'lobby' || !this.seated() || (!playing && !this.view)) this.showRoomPage();
+    else if (!this.table) this.renderTable();
     else this.updateTableMeta();
-    // The old host left: the card still says "Waiting for the host", so rebuild
-    // it now that the button is ours.
-    const resultShown = this.resultOverlay?.isConnected || (this.tableGame === 'texas' && this.table?.nodes?.result && !this.table.nodes.result.hidden);
-    if (previousHost !== room.hostId && room.hostId === this.you && this.lastResult && resultShown) {
-      // onResult swaps the sheet itself; removing it here would hide that it
-      // was already on screen.
-      this.onResult(this.lastResult);
+  }
+
+  seated() {
+    return !!this.room?.seats.some((s) => s.id === this.you);
+  }
+
+  /** Put the room page up (or patch it in place), dropping any table. */
+  showRoomPage() {
+    this.dropTable();
+    if (!this.roomPage) {
+      const page = createRoomPage({
+        online: this.online,
+        inviteUrl: this.inviteUrl(this.room.code),
+        hostInfo: this.client?.hostInfo,
+        money: (value, compact) => this.money(value, compact),
+        handlers: this.roomHandlers(),
+      });
+      this.shell(page.node);
+      this.roomPage = page;
     }
+    this.roomPage.update({ room: this.room, you: this.you, hostInfo: this.client?.hostInfo });
+  }
+
+  roomHandlers() {
+    // Mid-reconnect the new socket has not resumed yet, so nothing is sent.
+    const act = (send) => (...args) => {
+      if (this.guardReconnecting()) return;
+      // Saying why also releases the Deal button the page holds after a click.
+      if (!this.client?.connected) {
+        this.setNotice('Not connected to the room.', NOTICE_MS);
+        return;
+      }
+      this.setNotice('');
+      send(...args);
+    };
+    return {
+      onLeave: () => this.leave(),
+      onShare: (url, shareButton, urlInput) => this.shareInvite(url, shareButton, urlInput),
+      onDeal: act(() => this.client.start()),
+      onSit: act((seat) => this.client.sit(seat)),
+      onStand: act((id) => this.client.stand(id)),
+      onBet: act((amount) => this.client.bjBet(amount)),
+      onSettings: act((patch) => this.client.updateSettings(patch)),
+      onGame: act((id) => this.client.setGame(id)),
+    };
+  }
+
+  dropRoomPage() {
+    clearTimeout(this.noticeTimer);
+    this.roomPage?.destroy();
+    this.roomPage = null;
   }
 
   clearResult() {
     this.resultOverlay?.remove();
     this.resultOverlay = null;
-    this.lastResult = null;
+    this.sheetHand = null;
     for (const node of this.root.querySelectorAll(':scope > .overlay, :scope > .b2-overlay')) node.remove();
   }
 
+  /** Close the result of `hand` for good and go back to the room page. Nothing is sent. */
+  backToRoom(hand) {
+    this.dismissedHand = hand;
+    const record = readResume();
+    if (record) saveResume({ ...record, dismissedHand: hand });
+    this.showRoomPage();
+    this.guardReconnecting();
+  }
+
   onView(message) {
+    const hand = message.hand ?? null;
+    this.viewHand = hand;
+    // A closed result stays closed, and a redraw under an open one would wipe
+    // Hold'em's showdown.
+    if (hand !== null && (hand === this.dismissedHand || hand === this.sheetHand)) return;
+    if (this.room?.phase === 'playing' && !this.seated()) return;
+    // The last hand's table may still be up after the host switched games or stakes.
+    if (this.table && (this.tableGame !== this.game || this.tableStale)) this.dropTable();
     const isBig2 = this.game === 'big2';
     const isBj = this.game === 'blackjack';
     const isTexas = this.game === 'texas';
@@ -706,7 +719,7 @@ class LanScreens {
     table.update(view);
     // A (re)connect mid-hand missed the events, so show the play now standing.
     if (resync && view.trick) table.recordPlay(view.trick.seat, view.trick.combo, true);
-    if (firstOfDeal && view.you?.hand?.length === 13 && !view.trick && !view.history?.length) table.dealIn();
+    if (firstOfDeal && view.you?.hand?.length && !view.trick && !view.history?.length) table.dealIn();
   }
 
   onEvent(message) {
@@ -730,19 +743,28 @@ class LanScreens {
   }
 
   onResult(message) {
-    const game = message.game ?? this.game;
-    if (game === 'big2') this.onBig2Result(message);
-    else if (game === 'blackjack') this.onBjResult(message);
-    else if (game === 'texas') this.onHoldemResult(message);
-    else this.onDdzResult(message);
+    const hand = message.hand ?? this.viewHand ?? 0;
+    // No table: this viewer is already on the room page.
+    if (hand === this.dismissedHand || !this.table) return;
+    // The room may have switched games since; the sheet belongs to the open table.
+    const game = message.game ?? this.tableGame;
+    if (game === 'big2') this.onBig2Result(message, hand);
+    else if (game === 'blackjack') this.onBjResult(message, hand);
+    else if (game === 'texas') this.onHoldemResult(message, hand);
+    else this.onDdzResult(message, hand);
   }
 
-  onHoldemResult(message) {
-    this.lastResult = message;
+  onHoldemResult(message, hand) {
+    if (this.tableGame !== 'texas') return;
     const view = this.view;
     const mine = message.rows?.find((row) => row.seat === view?.seat);
-    // The finished view always lands first; without it (or a row) there is nothing to settle.
-    if (!mine || !this.table || this.tableGame !== 'texas' || view.phase !== 'finished' || !view.result) return;
+    // Nothing to settle for this viewer.
+    if (!mine) {
+      this.backToRoom(hand);
+      return;
+    }
+    // The finished view always lands first.
+    if (view.phase !== 'finished' || !view.result) return;
     const net = Number(mine.delta);
     const me = view.players[view.seat];
     this.table.setBankroll(Number(mine.chips));
@@ -753,29 +775,27 @@ class LanScreens {
     else if (me?.folded) handText = 'You folded';
     else if (view.result.uncontested) handText = 'Everyone else folded';
     else handText = view.result.hands?.[view.seat]?.name ?? '';
-    const isHost = this.room?.hostId === this.you;
+    this.sheetHand = hand;
     this.table.showResult({
       net,
       handText,
-      againLabel: isHost ? 'Next hand' : 'Waiting for the host',
-      againDisabled: !isHost,
-      onAgain: () => (isHost ? this.client.again() : null),
-      ...this.changeGameOption(isHost),
+      againLabel: 'Back to room',
+      onAgain: () => this.backToRoom(hand),
       onLeave: () => this.leave(),
     });
   }
 
-  onBjResult(message) {
-    this.lastResult = message;
+  onBjResult(message, hand) {
+    if (this.tableGame !== 'blackjack') return;
     const clean = message.rows.map(cleanBjRow);
     const mySeat = this.view?.seat;
     const mine = clean.find((row) => row.seat === mySeat);
-    // A watcher has nothing to settle. A seated player always gets a sheet, even
-    // without a row, so the host can still deal again.
-    const seated = !!this.room?.seats.some((s) => s.id === this.you);
-    if (!this.table || this.tableGame !== 'blackjack' || (!mine && !seated)) return;
-    // Sat the hand out with no chips (or no row at all): no win, no loss, no bet to size.
-    const out = !mine || mine.result === 'out';
+    if (!mine) {
+      this.backToRoom(hand);
+      return;
+    }
+    // Sat the hand out with no chips: no win, no loss.
+    const out = mine.result === 'out';
     const replacing = !!this.resultOverlay?.isConnected;
     this.resultOverlay?.remove();
     const signed = (delta) => `${delta > 0 ? '+' : delta < 0 ? '−' : ''}${this.money(Math.abs(delta))}`;
@@ -790,66 +810,60 @@ class LanScreens {
     const lines = [];
     const banker = clean.find((row) => row.isBanker);
     if (banker && mySeat !== banker.seat) lines.push(`Banker: <span>${escapeHtml(banker.name)}</span>`);
-    if (mine) lines.push(`Stack: <span>${this.money(mine.chips)}</span>`);
+    lines.push(`Stack: <span>${this.money(mine.chips)}</span>`);
     const capped = clean.filter((row) => row.capped).map((row) => escapeHtml(row.name));
     if (capped.length) lines.push(`Paid only what they had: <span>${capped.join(', ')}</span>`);
-    const limits = this.view?.limits ?? blackjackLimits(this.room?.settings ?? {});
-    const myBet = this.room?.seats.find((s) => s.id === this.you)?.bet;
-    const isHost = this.room?.hostId === this.you;
+    this.sheetHand = hand;
     this.resultOverlay = this.table.showResult({
       title: out ? 'Sat out' : mine.delta > 0 ? 'You win' : mine.delta < 0 ? 'You lose' : 'Push',
       win: out ? null : mine.delta > 0,
       deltaText: out ? '' : signed(mine.delta),
       rows,
       lines,
-      // The banker has no bet of their own to size, and a player sitting out has no chips for one.
-      betControl: !out && mine.seat >= 1 ? { min: limits.min, max: limits.max, value: typeof myBet === 'number' ? myBet : limits.min } : null,
-      againLabel: isHost ? 'Deal again' : 'Waiting for the host',
-      onAgain: () => (isHost ? this.client.again() : null),
-      ...this.changeGameOption(isHost),
+      againLabel: 'Back to room',
+      onAgain: () => this.backToRoom(hand),
       onLeave: () => this.leave(),
       immediate: replacing,
     });
   }
 
-  onDdzResult(message) {
-    this.lastResult = message;
+  onDdzResult(message, hand) {
     const rows = message.rows.map(cleanRow);
     const mine = rows.find((row) => row.seat === this.view?.seat);
-    if (!mine || !this.table) return;
+    if (!mine) {
+      this.backToRoom(hand);
+      return;
+    }
     // A resume replays the last result; never stack two cards. A sheet already
-    // on screen being rebuilt (resume replay, host handover) shouldn't vanish
-    // for the reveal delay.
+    // on screen being rebuilt shouldn't vanish for the reveal delay.
     const replacing = !!this.resultOverlay?.isConnected;
     this.resultOverlay?.remove();
     // Lines go through innerHTML, so every server value is coerced or escaped here.
     const lines = rows.map((row) =>
       `${row.seat === this.view.seat ? 'You' : escapeHtml(row.name)}: <span>${row.delta >= 0 ? '+' : '−'}${this.money(Math.abs(row.delta))}</span> → ${this.money(row.chips)}${row.capped ? ' (capped)' : ''}`);
     lines.unshift(`Winner: <span>${message.result?.landlordWon ? 'Landlord' : 'Farmers'}</span> at <span>×${Number(message.multiplier)}</span>`);
-    const isHost = this.room?.hostId === this.you;
+    this.sheetHand = hand;
     this.resultOverlay = this.table.showResult({
       title: mine.won ? 'You win' : 'You lose',
       win: mine.won,
       deltaText: `${mine.delta >= 0 ? '+' : '−'}${this.money(Math.abs(mine.delta))}`,
       lines,
-      againLabel: isHost ? 'Deal again' : 'Waiting for the host',
-      onAgain: () => (isHost ? this.client.again() : null),
-      ...this.changeGameOption(isHost),
+      againLabel: 'Back to room',
+      onAgain: () => this.backToRoom(hand),
+      leaveLabel: 'Leave',
       onLeave: () => this.leave(),
       immediate: replacing,
     });
   }
 
-  /** The host's way off a result card and back to the lobby, where the game can be switched. */
-  changeGameOption(isHost) {
-    return isHost ? { extraLabel: 'Change game', onExtra: () => this.client.toLobby() } : {};
-  }
-
-  onBig2Result(message) {
-    this.lastResult = message;
+  onBig2Result(message, hand) {
+    if (this.tableGame !== 'big2') return;
     const clean = message.rows.map(cleanRow);
     const mine = clean.find((row) => row.seat === this.view?.seat);
-    if (!mine || !this.table || this.tableGame !== 'big2') return;
+    if (!mine) {
+      this.backToRoom(hand);
+      return;
+    }
     const replacing = !!this.resultOverlay?.isConnected;
     this.resultOverlay?.remove();
     const rows = clean.map((row) => ({
@@ -867,16 +881,15 @@ class LanScreens {
     ];
     const capped = clean.filter((row) => row.capped).map((row) => escapeHtml(row.name));
     if (capped.length) lines.splice(2, 0, `Paid only what they had: <span>${capped.join(', ')}</span>`);
-    const isHost = this.room?.hostId === this.you;
+    this.sheetHand = hand;
     this.resultOverlay = this.table.showResult({
       title: mine.won ? 'You win' : 'You lose',
       win: mine.won,
       deltaText: `${mine.delta >= 0 ? '+' : '−'}${this.money(Math.abs(mine.delta))}`,
       rows,
       lines,
-      againLabel: isHost ? 'Deal again' : 'Waiting for the host',
-      onAgain: () => (isHost ? this.client.again() : null),
-      ...this.changeGameOption(isHost),
+      againLabel: 'Back to room',
+      onAgain: () => this.backToRoom(hand),
       onLeave: () => this.leave(),
       immediate: replacing,
     });
@@ -916,6 +929,7 @@ class LanScreens {
       this.wake?.();
       return;
     }
+    this.dismissedHand = record.dismissedHand ?? null;
     const run = ++this.runId;
     this.reconnecting = true;
     this.cold = cold;
@@ -1013,7 +1027,7 @@ class LanScreens {
     this.reconnecting = false;
     this.cold = false;
     this.wake?.();
-    if (this.table) this.setCaption('');
+    this.setCaption('');
   }
 
   onResumeFailed() {
@@ -1110,12 +1124,13 @@ class LanScreens {
     this.table?.destroy();
     this.table = null;
     this.tableGame = null;
+    this.tableStale = false;
     if (this.onResize) globalThis.removeEventListener('resize', this.onResize);
     this.onResize = null;
     this.view = null;
     this.dealKey = null;
-    this.lastResult = null;
     this.resultOverlay = null;
+    this.sheetHand = null;
   }
 
   leave() {
@@ -1142,6 +1157,10 @@ class LanScreens {
     if (this.client?.connected) this.client.leave();
     this.client?.close();
     clearResume();
+    this.dismissedHand = null;
+    this.dropRoomPage();
+    this.createPanel?.destroy();
+    this.createPanel = null;
     this.dropTable();
   }
 
@@ -1171,153 +1190,12 @@ class LanScreens {
     }
   }
 
-  renderRoomLobby() {
-    const room = this.room;
-    const isHost = room.hostId === this.you;
-    const hostInfo = this.client?.hostInfo;
-    // Online rooms never show a LAN address, and neither does a public host.
-    const showAddress = !this.online && !hostInfo?.public && !!hostInfo?.host;
-    // The big line is the five characters people read out. The address belongs
-    // underneath, for anyone whose page came from somewhere else.
-    const fullCode = showAddress ? formatCode(room.code, hostInfo.host, hostInfo.port) : room.code;
-    // The server refuses a deal with nobody seated; say so up front.
-    const ready = room.seats.some((s) => s.id && s.connected !== false);
-    const game = knownGame(room.settings.game);
-    const isBj = game === 'blackjack';
-    const skills = skillsFor(game);
-    const limits = isBj ? blackjackLimits(room.settings) : null;
-    const mySeat = room.seats.find((s) => s.id === this.you);
-    const spectating = !mySeat;
-    const playing = room.phase === 'playing';
-    const spectators = room.spectators ?? [];
-
-    const seatList = el('ul.seat-list');
-    room.seats.forEach((seat) => {
-      const bot = !seat.id;
-      let action = null;
-      if (!playing) {
-        if (bot && mySeat?.seat !== seat.seat) {
-          action = el('button.btn.btn--small', { type: 'button', onclick: () => this.client.sit(seat.seat) }, isBj && seat.seat === 0 ? 'Bank here' : 'Sit here');
-        } else if (seat.id === this.you) {
-          action = el('button.btn.btn--small', { type: 'button', onclick: () => this.client.stand() }, 'Watch');
-        } else if (seat.id && isHost) {
-          action = el('button.btn.btn--small', { type: 'button', onclick: () => this.client.stand(seat.id) }, 'To watchers');
-        }
-      }
-      seatList.append(el('li', { class: seat.isHost ? 'is-host' : '' },
-        el('span', isBj ? (seat.seat === 0 ? 'Banker' : `Seat ${seat.seat}`) : `Seat ${seat.seat + 1}`),
-        el('span', { style: 'flex:1' }, bot
-          ? (isBj ? 'Bot' : `Bot (${skills[room.settings.botSkill]?.name ?? room.settings.botSkill})`)
-          : (seat.connected === false ? `${String(seat.name)} (away)` : String(seat.name))),
-        seat.isHost ? el('span', 'host') : null,
-        isBj && typeof seat.bet === 'number' ? el('span.seat-list__bet', `Bet ${this.money(seat.bet, true)}`) : null,
-        el('span.seat-list__chips', seat.id ? this.money(seat.chips, true) : '—'),
-        action,
-      ));
-    });
-
-    let watching = null;
-    if (spectators.length) {
-      const watchList = el('ul.seat-list');
-      for (const person of spectators) {
-        watchList.append(el('li', { class: person.isHost ? 'is-host' : '' },
-          el('span', { style: 'flex:1' }, person.connected === false ? `${String(person.name)} (away)` : String(person.name)),
-          person.isHost ? el('span', 'host') : null,
-          el('span.seat-list__chips', this.money(person.chips, true)),
-        ));
-      }
-      watching = [el('h3.seat-heading', 'Watching'), watchList];
-    }
-
-    // Only the host can switch, and not mid-hand; everyone else just sees which game it is.
-    const canPick = isHost && !playing;
-    const gamePicker = canPick
-      ? el('div.game-pick', { role: 'group', 'aria-label': 'Game' },
-        ...onlineGames().map((def) => {
-          const current = def.id === game;
-          return el('button.game-pick__btn', {
-            type: 'button', 'aria-pressed': current ? 'true' : 'false', disabled: current, onclick: () => this.client.setGame(def.id),
-          },
-          el('b', def.onlineName ?? def.name), ' ', def.nameZh ? el('span', def.nameZh) : null,
-          el('small', def.onlineSeatsLabel ?? `${SEATS_BY_GAME[def.id]} seats`));
-        }))
-      : null;
-
-    // A bet can be set while the table is idle so the first deal already has it.
-    let betPicker = null;
-    if (isBj && mySeat && mySeat.seat >= 1 && !playing) {
-      betPicker = el('div.bj-lobby-bet', createBetStepper({
-        min: limits.min,
-        max: limits.max,
-        value: typeof mySeat.bet === 'number' ? mySeat.bet : limits.min,
-        money: (v) => this.money(v),
-        onChange: (amount) => this.client.bjBet(amount),
-      }));
-    }
-
-    let invite = null;
-    if (this.online) {
-      const url = this.inviteUrl(room.code);
-      const urlInput = el('input.input', {
-        readonly: true, value: url, 'aria-label': 'Invite link',
-        onfocus: (event) => event.target.select(),
-      });
-      const shareButton = el('button.btn', { type: 'button' }, 'Share link');
-      shareButton.addEventListener('click', () => this.shareInvite(url, shareButton, urlInput));
-      invite = [
-        el('p.room-url', 'Invite link'),
-        el('div.invite-row', urlInput, shareButton),
-      ];
-    }
-
-    const tiles = [];
-    if (!canPick) tiles.push(statTile('Game', gameById(game).onlineName ?? gameById(game).name));
-    tiles.push(statTile('Starting stack', this.money(room.settings.startingChips)));
-    if (isBj) tiles.push(statTile('Bets', `${this.money(limits.min, true)}–${this.money(limits.max, true)}`, 'Per seat; the banker covers every seat'));
-    else if (game === 'big2') tiles.push(statTile('Per card left', this.money(room.settings.pot / 10)));
-    else if (game === 'texas') {
-      const blinds = holdemBlinds(room.settings.pot);
-      tiles.push(statTile('Blinds', `${this.money(blinds.small, true)}/${this.money(blinds.big, true)}`, 'Small / big blind'));
-    }
-    else tiles.push(statTile('Base stake', this.money(room.settings.pot), 'Per seat, before the multiplier'));
-
-    this.shell(
-      this.backLink('Leave room', () => this.leave()),
-      el('div.page__head',
-        el('h1.page__title', isHost ? 'Your room is open' : (spectating ? 'You\'re watching' : 'Waiting for the host')),
-        el('p.page__sub', isHost
-          ? (this.online ? 'Send the invite link, or read the code out.' : 'Read the code out. Everyone else opens this same address and joins.')
-          : (spectating
-            ? (playing ? 'A hand is being played. You can take a free seat when it ends.' : 'Take a free seat to play the next hand, or keep watching.')
-            : 'You are seated. The host starts the hand.')),
-      ),
-      el('div.card-panel',
-        el('div.room-code', String(room.code)),
-        this.online ? invite : el('p.room-url', showAddress
-          ? `Everyone opens http://${hostInfo.host}:${hostInfo.port} on this network, then joins with ${room.code}. From another page, the full code is ${fullCode}.`
-          : `Others join with ${room.code}`),
-        gamePicker ? el('p.seat-heading', 'Game') : null,
-        gamePicker,
-        seatList,
-        betPicker,
-        watching,
-        el('div.stat-grid.stat-grid--spaced', ...tiles),
-        el('div.btn-row.btn-row--spaced',
-          isHost
-            ? el('button.btn.btn--primary.btn--big', { type: 'button', disabled: !ready, onclick: () => this.client.start() }, 'Deal')
-            // Not a .footnote: toast() writes refusals into the first one.
-            : el('span.field__hint', 'The host will deal when everyone is in.'),
-        ),
-        el('p.footnote', ''),
-      ),
-    );
-  }
-
   renderTable() {
     // A second table (or a second resize listener) would keep painting after
     // the first one left the screen.
     if (this.onResize) globalThis.removeEventListener('resize', this.onResize);
     this.table?.destroy();
+    this.dropRoomPage();
     clear(this.root);
     const settings = this.room?.settings ?? defaultSettings(this.gameId);
     const mine = this.room?.seats.find((s) => s.id === this.you);
@@ -1376,7 +1254,6 @@ class LanScreens {
           onHit: guarded(() => this.client.bjHit()),
           onStand: guarded(() => this.client.bjStand()),
           onOpen: guarded((seat) => this.client.bjOpen(seat)),
-          onBet: guarded((amount) => this.client.bjBet(amount)),
           onLeave: () => this.leave(),
         },
       });
@@ -1426,13 +1303,7 @@ class LanScreens {
   updateTableMeta() {
     const mine = this.room?.seats.find((s) => s.id === this.you);
     if (mine && this.table) this.table.setBankroll(mine.chips);
-    // The host may have clamped the step; show the bet it holds, not the one tapped.
-    if (mine && typeof mine.bet === 'number' && this.tableGame === 'blackjack' && this.resultOverlay?.isConnected) this.table.setBet(mine.bet);
   }
-}
-
-function statTile(k, v, hint) {
-  return el('div.stat', { title: hint }, el('div.stat__k', k), el('div.stat__v', v));
 }
 
 export { wait };

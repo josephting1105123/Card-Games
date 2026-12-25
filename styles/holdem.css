@@ -72,6 +72,8 @@
 .he-seats { position: absolute; inset: 0; pointer-events: none; }
 
 .he-seat { position: absolute; display: flex; flex-direction: column; align-items: center; }
+/* An empty seat draws nothing; the flex display above would beat the attribute. */
+.he-seat[hidden] { display: none; }
 .he-seat--self { left: 50%; bottom: 0; transform: translateX(-50%); }
 .he-seat--top { left: 50%; top: 0; transform: translateX(-50%); }
 .he-seat--tl { left: 12%; top: 30%; transform: translate(-50%, -50%); }
@@ -244,6 +246,9 @@
 .he-hole {
   --he-hole-lift: calc(var(--he-hole-card) * 1.4 * 0.05);
   display: flex; gap: 4px; flex: none;
+  /* Holds its two-card box with no hand, so the dock, and with it every seat on
+     the felt, does not jump for a viewer waiting to join. */
+  min-width: calc(var(--he-hole-card) * 2 + 4px); min-height: calc(var(--he-hole-card) * 1.4);
   transition: transform var(--dur-slow) var(--ease-std), opacity var(--dur-slow) var(--ease-std);
 }
 .he-hole .card { --card-w: var(--he-hole-card); }

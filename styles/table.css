@@ -295,7 +295,7 @@
    Transform and opacity only, so the whole flourish stays on the compositor.
    Every phase of the deal — the shuffle flourish, each of the round-robin
    flights, the hand's gather and sorted re-spread, and the landlord's three —
-   reuses the one cg-fly keyframe below; tableview.js writes the ten --f*/--t*
+   reuses the one cg-fly keyframe below; tableview.js writes the ten --f-* and --t-*
    custom properties per call and restarts the animation. Nothing here reads
    a guessed vw/vh: every from/to pair is pixels off the dealer stack's own
    measured centre, from tableview.js's single measurement pass. */

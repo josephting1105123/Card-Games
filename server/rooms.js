@@ -13,7 +13,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { makeRng } from '../src/core/rng.js';
-import { BIG2_MIN_STACK, C2S, MAX_MEMBERS, S2C, SEATS_BY_GAME, TEXAS_MIN_STACK, blackjackLimits, encode, potForStack, sanitiseSettings } from '../src/net/protocol.js';
+import { amountOf, C2S, MAX_MEMBERS, S2C, SEATS_BY_GAME, blackjackLimits, dealProblem, encode, fillsBots, minStackFor, potForStack, sanitiseSettings, seatsFor } from '../src/net/protocol.js';
 import { generateCode } from '../src/net/roomcode.js';
 import { gameAdapter } from './games.js';
 
@@ -154,7 +154,6 @@ export class RoomHub {
       case C2S.CREATE: return this.create(conn, message);
       case C2S.JOIN: return this.join(conn, message);
       case C2S.SETTINGS: return this.updateSettings(conn, message);
-      case C2S.SEAT_FILL: return this.setHumanSeats(conn, message);
       case C2S.SET_GAME: return this.setGame(conn, message);
       case C2S.SIT: return this.sit(conn, message);
       case C2S.STAND: return this.stand(conn, message);
@@ -212,7 +211,7 @@ export class RoomHub {
       hostId: conn.id,
       settings,
       members: new Map(),
-      seats: new Array(adapter.seats).fill(null),
+      seats: new Array(seatsFor(settings)).fill(null),
       state: null,
       phase: 'lobby',
       botTimer: null,
@@ -258,9 +257,9 @@ export class RoomHub {
     // A hand in progress keeps its table; a newcomer watches until it ends.
     const open = room.phase !== 'playing';
     let seatIndex = null;
-    if (open && this.seatedCount(room) < room.settings.humanSeats && room.seats.includes(null)) {
+    if (open && room.seats.includes(null)) {
       seatIndex = room.seats.indexOf(null);
-    } else if (open && this.seatedCount(room) >= room.settings.humanSeats) {
+    } else if (open) {
       const evict = longestGone((m) => m.seat !== null);
       if (evict) {
         seatIndex = evict.seat;
@@ -283,10 +282,6 @@ export class RoomHub {
     this.sendRoom(room, member, { code });
     this.broadcastRoom(room);
     return undefined;
-  }
-
-  seatedCount(room) {
-    return room.seats.filter((id) => id !== null).length;
   }
 
   /** `seatIndex` null seats the member as a spectator: in the room, watching, holding no seat. */
@@ -318,24 +313,44 @@ export class RoomHub {
   updateSettings(conn, message) {
     const room = this.roomOf(conn);
     if (room.hostId !== conn.data.member) return this.fail(conn, 'only the room host can change the settings');
-    if (room.phase !== 'lobby') return this.fail(conn, 'the settings are locked once a hand is dealt');
-    // Settings never carry the game: the seats array and the engine are built for
-    // it, and switching them is setGame()'s job.
-    room.settings = sanitiseSettings({ ...room.settings, ...message.settings, game: room.settings.game });
-    for (const id of room.chips.keys()) room.chips.set(id, room.settings.startingChips);
-    room.departed.clear(); // a new starting stack resets everyone, including those away
+    if (room.phase === 'playing') return this.fail(conn, 'finish the hand before changing the settings');
+    this.dropResult(room);
+    // Only these are the host's to change here. Settings never carry the game: the
+    // engine is built for it, and switching it is setGame()'s job.
+    const asked = message.settings ?? {};
+    const picked = {};
+    for (const key of ['big2Table', 'big2Leftover', 'fillBots', 'botSkill', 'startingChips', 'pot']) {
+      if (asked[key] !== undefined) picked[key] = asked[key];
+    }
+    // A junk amount must leave the room's own standing, not fall back to a default.
+    for (const key of ['startingChips', 'pot']) {
+      if (!Number.isFinite(amountOf(picked[key]))) delete picked[key];
+    }
+    const restack = picked.startingChips !== undefined;
+    const next = { ...room.settings, ...picked };
+    if (restack && picked.pot === undefined) {
+      next.startingChips = Math.max(minStackFor(room.settings.game), Number(picked.startingChips));
+      delete next.pot; // sanitiseSettings derives it from the stack
+    }
+    room.settings = sanitiseSettings(next);
+    // Purses move only for a new starting stack, which resets everyone, including those away.
+    if (restack) {
+      for (const id of room.chips.keys()) room.chips.set(id, room.settings.startingChips);
+      room.departed.clear();
+      room.bets.clear();
+    }
+    if (seatsFor(room.settings) !== room.seats.length) this.reseat(room, seatsFor(room.settings));
     this.broadcastRoom(room);
     return undefined;
   }
 
-  setHumanSeats(conn, message) {
-    const room = this.roomOf(conn);
-    if (room.hostId !== conn.data.member) return this.fail(conn, 'only the room host can change the seats');
-    if (room.phase !== 'lobby') return this.fail(conn, 'the seats are locked once a hand is dealt');
-    const wanted = Math.min(room.adapter.seats, Math.max(this.seatedCount(room), Math.round(Number(message.humanSeats) || 1)));
-    room.settings.humanSeats = wanted;
-    this.broadcastRoom(room);
-    return undefined;
+  /** Put a finished hand's result away, so the room is a lobby again. */
+  dropResult(room) {
+    if (room.phase !== 'finished') return;
+    clearTimeout(room.botTimer);
+    room.state = null;
+    room.lastResult = null;
+    room.phase = 'lobby';
   }
 
   /**
@@ -353,14 +368,21 @@ export class RoomHub {
       return undefined;
     }
     clearTimeout(room.botTimer);
-    const oldHumanSeats = room.settings.humanSeats;
     room.adapter = gameAdapter(game);
     // Players' own chips stay as they are; only the room's reference stack is lifted.
-    const floor = game === 'big2' ? BIG2_MIN_STACK : game === 'texas' ? TEXAS_MIN_STACK : 0;
-    const stack = Math.max(floor, room.settings.startingChips);
+    const stack = Math.max(minStackFor(game), room.settings.startingChips);
     room.settings = sanitiseSettings({ ...room.settings, game, startingChips: stack, pot: potForStack(game, stack) });
+    this.reseat(room, seatsFor(room.settings));
+    room.state = null;
+    room.lastResult = null;
+    room.phase = 'lobby';
+    room.dealKey = null;
+    this.broadcastRoom(room);
+    return undefined;
+  }
 
-    const newN = room.adapter.seats;
+  /** Rebuild the table at `newN` seats: people keep their seat, the host never loses one. */
+  reseat(room, newN) {
     const oldN = room.seats.length;
     const seats = new Array(newN).fill(null);
     const overflow = [];
@@ -376,6 +398,10 @@ export class RoomHub {
     if (hostIndex > 0) overflow.unshift(...overflow.splice(hostIndex, 1));
     for (const m of overflow) {
       let free = seats.indexOf(null);
+      // A player who is here outranks one who has dropped, who keeps their purse in the stands.
+      if (free < 0 && m.connected) {
+        free = seats.findLastIndex((id) => id !== room.hostId && !room.members.get(id).connected);
+      }
       if (free < 0 && m.id === room.hostId) {
         for (let i = newN - 1; i >= 0; i--) {
           if (seats[i] !== room.hostId) {
@@ -400,13 +426,6 @@ export class RoomHub {
       m.seat = index < 0 ? null : index;
       if (m.conn?.data) m.conn.data.seat = m.seat;
     }
-    room.settings.humanSeats = Math.min(newN, Math.max(oldHumanSeats, this.seatedCount(room)));
-    room.state = null;
-    room.lastResult = null;
-    room.phase = 'lobby';
-    room.dealKey = null;
-    this.broadcastRoom(room);
-    return undefined;
   }
 
   sit(conn, message) {
@@ -422,7 +441,6 @@ export class RoomHub {
     room.seats[seat] = member.id;
     member.seat = seat;
     conn.data.seat = seat;
-    room.settings.humanSeats = Math.min(room.seats.length, Math.max(room.settings.humanSeats, this.seatedCount(room)));
     this.broadcastRoom(room);
     return undefined;
   }
@@ -447,19 +465,26 @@ export class RoomHub {
     const room = this.roomOf(conn);
     if (room.hostId !== conn.data.member) return this.fail(conn, 'only the room host can return to the lobby');
     if (room.phase === 'playing') return this.fail(conn, 'finish the hand first');
-    if (room.phase === 'finished') {
-      clearTimeout(room.botTimer);
-      room.state = null;
-      room.lastResult = null;
-      room.phase = 'lobby';
-    }
+    this.dropResult(room);
     this.broadcastRoom(room);
     return undefined;
   }
 
-  /** A hand needs at least one person at the table to deal it to. */
-  nobodySeated(room) {
-    return ![...room.members.values()].some((m) => m.seat !== null && m.connected);
+  /** The table as dealProblem() reads it, in seat order. */
+  dealSeats(room) {
+    return room.seats.map((id) => {
+      const member = id ? room.members.get(id) : null;
+      return {
+        taken: !!member,
+        connected: !!member?.connected,
+        chips: member ? room.chips.get(id) ?? room.settings.startingChips : 0,
+      };
+    });
+  }
+
+  /** Whether a bot plays this seat when no connected member does; Ban Luck always has a banker. */
+  botFills(room, seat) {
+    return fillsBots(room.settings) || (room.settings.game === 'blackjack' && seat === 0);
   }
 
   // --- play ------------------------------------------------------------------
@@ -468,7 +493,6 @@ export class RoomHub {
     const room = this.roomOf(conn);
     if (room.hostId !== conn.data.member) return this.fail(conn, 'only the room host can start the hand');
     if (room.phase === 'playing') return this.fail(conn, 'the hand is already running');
-    if (this.nobodySeated(room)) return this.fail(conn, 'nobody is sitting at the table');
     return this.tryDeal(conn, room);
   }
 
@@ -478,16 +502,15 @@ export class RoomHub {
     // A second press on "next hand" lands here after the deal already worked, so
     // there is nothing to tell the host.
     if (room.phase === 'playing') return;
-    if (this.nobodySeated(room)) return this.fail(conn, 'nobody is sitting at the table');
     return this.tryDeal(conn, room);
   }
 
   /** Deal, unless the game says the table cannot be dealt to (a refusal, not a fault, so no reset). */
   tryDeal(conn, room) {
     try {
-      const players = this.lineup(room);
-      if (room.adapter.canDeal && !room.adapter.canDeal(players)) return this.fail(conn, 'only one player has chips left');
-      this.deal(room, players);
+      const problem = dealProblem(room.settings, this.dealSeats(room));
+      if (problem) return this.fail(conn, problem);
+      this.deal(room);
     } catch (error) {
       this.isolate(room, error);
     }
@@ -513,13 +536,13 @@ export class RoomHub {
     else this.scheduleBots(room);
   }
 
-  /** Who sits where for the next deal: connected members as themselves, every other seat a bot. */
+  /** Who sits where for the next deal: connected members as themselves, every other seat a bot or empty. */
   lineup(room) {
     const { adapter } = room;
     const skill = adapter.skillByName(room.settings.botSkill);
     const spare = [...BOT_NAMES].sort(() => Math.random() - 0.5);
     const players = [];
-    for (let seat = 0; seat < adapter.seats; seat++) {
+    for (let seat = 0; seat < room.seats.length; seat++) {
       const memberId = room.seats[seat];
       const member = memberId ? room.members.get(memberId) : null;
       if (member && member.connected) {
@@ -530,6 +553,8 @@ export class RoomHub {
           bet: room.bets.get(member.id),
           chips: room.chips.get(member.id) ?? room.settings.startingChips,
         });
+      } else if (!this.botFills(room, seat)) {
+        players.push({ id: `empty-${seat}`, name: '', isBot: true, empty: true, chips: 0 });
       } else {
         const name = spare.pop() ?? 'Bot';
         const id = `bot-${seat}`;
@@ -566,7 +591,10 @@ export class RoomHub {
     const member = room.members.get(conn.data.member);
     if (!member || member.seat === null) return this.fail(conn, 'you are not seated');
     // A seat dealt to a bot while its member was away stays the bot's for the hand, even after they resume.
-    if (room.state.players[member.seat]?.id !== member.id) return this.fail(conn, 'a bot is playing your seat this hand');
+    const dealt = room.state.players[member.seat];
+    if (dealt?.id !== member.id) {
+      return this.fail(conn, dealt?.empty ? 'you join from the next hand' : 'a bot is playing your seat this hand');
+    }
     const before = room.adapter.snapshot(room.state, member.seat);
     const result = apply(room.state, member.seat, message);
     if (!result?.ok) return this.fail(conn, result?.error ?? 'that move was refused');
@@ -627,6 +655,8 @@ export class RoomHub {
     if (room.state?.game === 'holdem') room.lastHoldemButton = room.state.button;
     this.stashLeavers(room);
     room.phase = 'finished';
+    // The client matches a result to the hand it was watching.
+    frame.hand = room.handNo;
     // Kept so a player who resumes after the hand ended still sees the result.
     room.lastResult = frame;
     this.broadcast(room, frame);
@@ -671,8 +701,9 @@ export class RoomHub {
     if (!member || member.conn !== conn) return;
 
     const playing = room.phase === 'playing' && room.state;
-    // A spectator has no seat to hand to a bot.
-    const holdsSeat = playing && member.seat !== null;
+    // A spectator has no seat to hand to a bot, and neither has someone who was away
+    // at the deal: their purse is filed by releaseSeat() if they leave.
+    const holdsSeat = playing && member.seat !== null && room.state.players[member.seat]?.id === member.id;
     member.connected = false;
     if (holdsSeat) {
       // Hand the seat to a bot so the table does not wedge mid-hand.
@@ -713,7 +744,7 @@ export class RoomHub {
     }
     this.reassignHost(room);
     this.broadcastRoom(room);
-    this.broadcastViews(room);
+    if (playing) this.broadcastViews(room);
   }
 
   /** Take back a seat that was held after a drop, using the token from its ROOM frame. */
@@ -849,6 +880,7 @@ export class RoomHub {
       hostId: room.hostId,
       phase: room.phase,
       settings: room.settings,
+      blocked: dealProblem(room.settings, this.dealSeats(room)),
       seats: room.seats.map((id, seat) => {
         const member = id ? room.members.get(id) : null;
         return {
@@ -863,6 +895,8 @@ export class RoomHub {
             ? room.bets.get(id) ?? blackjackLimits(room.settings).min
             : null,
           bot: !member,
+          // Who plays this seat at the next deal, when it is not its member.
+          filler: member?.connected ? null : this.botFills(room, seat) ? 'bot' : 'empty',
         };
       }),
       spectators: [...room.members.values()]

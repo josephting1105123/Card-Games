@@ -121,14 +121,14 @@ test('a room can be priced small, and its ceiling is the high one', () => {
   assert.equal(DEFAULT_SETTINGS.capFactor, HAND_CAP_FACTOR, 'rooms get the same high ceiling as the solo tables');
   assert.deepEqual(
     { pot: DEFAULT_SETTINGS.pot, startingChips: DEFAULT_SETTINGS.startingChips },
-    suggestedStakes(DEFAULT_ROOM_CURRENCY),
+    { pot: 20, startingChips: 1_000 },
   );
   assert.equal(sanitiseSettings({ pot: 5, startingChips: 100 }).pot, 5);
   assert.equal(sanitiseSettings({ pot: 0 }).pot, 1, 'still clamped above zero');
-  // A host who names a pot and no stack gets the house multiple of that pot,
-  // not the default coin's stack.
-  assert.equal(sanitiseSettings({ currency: 'gold', pot: 50 }).startingChips, 50 * STARTING_STACK_MULTIPLE);
-  assert.equal(sanitiseSettings({ pot: 4 }).startingChips, 4 * STARTING_STACK_MULTIPLE);
+  // A host who names a pot and no stack gets a stack sized to that pot,
+  // not the suggested one.
+  assert.equal(sanitiseSettings({ currency: 'gold', pot: 50 }).startingChips, 2_500);
+  assert.equal(sanitiseSettings({ pot: 4 }).startingChips, 200);
   assert.equal(sanitiseSettings({ pot: 1_000, startingChips: 999 }).startingChips, 999,
     'but an explicit stack is left alone');
 });

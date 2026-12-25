@@ -8,14 +8,12 @@
  */
 
 import { DEFAULT_ROOM_CURRENCY } from '../core/currency.js';
-import { STARTING_STACK_MULTIPLE, stackForPot, suggestedStakes } from '../core/economy.js';
 
 export const C2S = {
   HELLO: 'hello',
   CREATE: 'create',
   JOIN: 'join',
   SETTINGS: 'settings',
-  SEAT_FILL: 'seat_fill',   // host adds or removes a bot in a seat
   START: 'start',
   BID: 'bid',
   PLAY: 'play',
@@ -66,16 +64,63 @@ export const BIG2_MIN_STACK = 100;
 /** Smallest Hold'em stack: a big blind is a hundredth of it and never under 2. */
 export const TEXAS_MIN_STACK = 200;
 
+/** One starting stack suggested for every game, so switching games never asks for a new one. */
+export const SUGGESTED_STACK = 1_000;
+export const STACK_PRESETS = [500, 1_000, 2_000, 5_000];
+
+/** Smallest stack each game still plays sensibly with. */
+export function minStackFor(game) {
+  if (game === 'big2') return BIG2_MIN_STACK;
+  if (game === 'texas') return TEXAS_MIN_STACK;
+  return 50;
+}
+
+/** How many of a game's pots make a stack, for a room that names a pot and no stack. */
+const STACK_PER_POT = { doudizhu: 50, big2: 10, blackjack: 50, texas: 100 };
+
 /**
- * The pot a room should play for after a game switch, keeping its stack worth the
- * same number of pots. Big Two stakes move in tens; Dou Di Zhu's in ones.
+ * The pot a room should play for with this stack. Big Two stakes move in tens and
+ * its rate is pot / 10, so a card costs a hundredth of the stack.
  */
 export function potForStack(game, stack) {
   // Hold'em's pot is the big blind, kept even so the small blind is exactly half: a stack of about 100 big blinds.
   if (game === 'texas') return Math.max(2, Math.round(stack / 200) * 2);
   return game === 'big2'
-    ? Math.max(10, Math.round(stack / (STARTING_STACK_MULTIPLE * 10)) * 10)
-    : Math.max(1, Math.round(stack / STARTING_STACK_MULTIPLE));
+    ? Math.max(10, Math.round(stack / 100) * 10)
+    : Math.max(1, Math.round(stack / STACK_PER_POT.doudizhu));
+}
+
+/** Seats the room's table has: the three-handed Big Two variants seat three. */
+export function seatsFor(settings) {
+  if (settings.game === 'big2' && settings.big2Table !== 'four13') return 3;
+  return SEATS_BY_GAME[settings.game];
+}
+
+/** Games a host may run without bots in the empty seats. */
+export const BOTS_OPTIONAL = ['blackjack', 'texas'];
+
+export function fillsBots(settings) {
+  return !BOTS_OPTIONAL.includes(settings.game) || settings.fillBots !== false;
+}
+
+/**
+ * Why a hand cannot be dealt, or null. `seats` is in seat order. Shared so the
+ * host's button and the server agree.
+ */
+export function dealProblem(settings, seats) {
+  const seated = (seat) => Boolean(seat.taken && seat.connected);
+  if (!seats.some(seated)) return 'nobody is sitting at the table';
+  // Seat 0 is the banker; a round needs someone betting against it.
+  if (settings.game === 'blackjack' && !fillsBots(settings)
+    && !seats.slice(1, 5).some((seat) => seated(seat) && seat.chips >= 1)) {
+    return 'Ban Luck needs someone in a player seat';
+  }
+  if (settings.game === 'texas') {
+    const bots = fillsBots(settings);
+    const funded = seats.filter((seat) => (seated(seat) ? seat.chips > 0 : bots)).length;
+    if (funded < 2) return 'Hold’em needs two players with coins';
+  }
+  return null;
 }
 
 /** A blackjack room's bet range: the pot is the table minimum, the ceiling ten of them. */
@@ -85,6 +130,10 @@ export function blackjackLimits(settings) {
 
 const knownGame = (id) => (Object.hasOwn(SEATS_BY_GAME, id) ? id : 'doudizhu');
 
+/** Big Two table options; the first of each is the default. */
+const BIG2_TABLES = ['four13', 'three17', 'three13'];
+const BIG2_LEFTOVERS = ['discard', 'diamond'];
+
 /** Defaults for a new room of `game`; an unknown game gets Dou Di Zhu's. */
 export function defaultSettings(game = 'doudizhu') {
   const id = knownGame(game);
@@ -93,7 +142,8 @@ export function defaultSettings(game = 'doudizhu') {
     // A room deals out its own temporary coins rather than touching anybody's
     // single-player purse. Always silver; see core/currency.js.
     currency: DEFAULT_ROOM_CURRENCY,
-    ...suggestedStakes(DEFAULT_ROOM_CURRENCY),
+    pot: potForStack(id, SUGGESTED_STACK),
+    startingChips: SUGGESTED_STACK,
   };
   if (id === 'doudizhu') {
     base.baseMultiplier = 2;
@@ -103,7 +153,10 @@ export function defaultSettings(game = 'doudizhu') {
     base.capFactor = 100;
   }
   base.botSkill = 'steady';
-  base.humanSeats = 2; // the rest of the seats are filled by bots
+  // Kept for every game, so a host who switches games and back finds them as they were.
+  base.big2Table = BIG2_TABLES[0];
+  base.big2Leftover = BIG2_LEFTOVERS[0];
+  base.fillBots = true;
   return base;
 }
 
@@ -122,6 +175,15 @@ export const SETTING_LIMITS = {
  */
 export const BOT_SKILLS = ['novice', 'casual', 'steady', 'sharp', 'expert', 'master', 'grandmaster'];
 
+/**
+ * A typed amount, or NaN. Number() alone reads null (what JSON makes of NaN),
+ * blank strings, arrays and booleans as real stacks.
+ */
+export function amountOf(value) {
+  if (typeof value === 'number') return value;
+  return typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+}
+
 /** Clamp whatever a host typed into something the table can actually run. */
 export function sanitiseSettings(input = {}) {
   const game = knownGame(input.game);
@@ -134,17 +196,22 @@ export function sanitiseSettings(input = {}) {
     const limit = SETTING_LIMITS[key];
     return Math.min(limit.max, Math.max(limit.min, value));
   };
-  // The pot is settled first, because a room that names a pot and no stack gets
-  // the house multiple of it rather than the default coin's stack.
-  const pot = Number(input.pot);
-  out.pot = Number.isFinite(pot) ? clamp('pot', pot) : suggestedStakes(out.currency).pot;
-  const stack = Number(input.startingChips);
-  out.startingChips = clamp('startingChips', Number.isFinite(stack) ? stack : stackForPot(out.pot));
+  // Either amount can be derived from the other; with neither, the defaults stand.
+  const pot = amountOf(input.pot);
+  const stack = amountOf(input.startingChips);
+  if (Number.isFinite(stack)) {
+    out.startingChips = clamp('startingChips', stack);
+    out.pot = clamp('pot', Number.isFinite(pot) ? pot : potForStack(game, out.startingChips));
+  } else if (Number.isFinite(pot)) {
+    out.pot = clamp('pot', pot);
+    out.startingChips = clamp('startingChips', out.pot * STACK_PER_POT[game]);
+  }
   // baseMultiplier and capFactor stay at the defaults set above; Big Two
   // settles by cards left and has neither.
   if (BOT_SKILLS.includes(input.botSkill)) out.botSkill = input.botSkill;
-  const humans = Number(input.humanSeats);
-  if (Number.isFinite(humans)) out.humanSeats = Math.min(SEATS_BY_GAME[game], Math.max(1, Math.round(humans)));
+  if (BIG2_TABLES.includes(input.big2Table)) out.big2Table = input.big2Table;
+  if (BIG2_LEFTOVERS.includes(input.big2Leftover)) out.big2Leftover = input.big2Leftover;
+  out.fillBots = input.fillBots !== false;
   return out;
 }
 

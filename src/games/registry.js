@@ -39,6 +39,7 @@ export const GAMES = [
     players: 4,
     status: 'ready',
     online: true,
+    onlineSeatsLabel: '3 or 4 players',
     accent: '#2f6fc8',
     description:
       'Four players, 13 cards each, and suits rank too: ♦ < ♣ < ♥ < ♠. Whoever holds the 3♦ leads; empty your hand first and every other seat pays you by the card.',
@@ -82,6 +83,7 @@ export const GAMES = [
     accent: '#5b3fa8',
     noElo: true,
     online: true,
+    onlineSeatsLabel: '2 to 6 players',
     description: 'You and five bots, two hole cards each, five on the board. Buy in for up to 100 big blinds and bet it all if you dare.',
     ruleNotes: [
       'Best five-card hand wins, high to low: straight flush, four of a kind, full house, flush, straight, three of a kind, two pair, pair, high card.',

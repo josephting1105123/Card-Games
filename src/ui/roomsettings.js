@@ -1,0 +1,337 @@
+/**
+ * The room settings panel, shared by the create form and the room page so the
+ * two can never offer different things. It builds its controls once and patches
+ * them in place afterwards: a ROOM frame arrives whenever anyone does anything,
+ * and it must not steal focus or wipe an amount somebody is half way through.
+ */
+
+import { SKILLS as BIG2_SKILLS } from '../games/big2/ai.js';
+import { SKILLS as DDZ_SKILLS } from '../games/doudizhu/ai.js';
+import { SKILLS as HOLDEM_SKILLS } from '../games/holdem/ai.js';
+import { GAMES } from '../games/registry.js';
+import {
+  SEATS_BY_GAME, SETTING_LIMITS, STACK_PRESETS, SUGGESTED_STACK,
+  blackjackLimits, defaultSettings, fillsBots, minStackFor, potForStack, BOTS_OPTIONAL,
+} from '../net/protocol.js';
+import { clear, el } from './dom.js';
+
+export function skillsFor(game) {
+  if (game === 'texas') return HOLDEM_SKILLS;
+  return game === 'big2' ? BIG2_SKILLS : DDZ_SKILLS;
+}
+
+/** A Hold'em room's blinds: the pot is the big blind, the small blind is half of it (at least 1). */
+export function holdemBlinds(pot) {
+  return { small: Math.max(1, Math.floor(pot / 2)), big: pot };
+}
+
+/** The games a room can be made for, in the order the registry lists them. */
+export function onlineGames() {
+  return GAMES.filter((g) => g.online);
+}
+
+/** A skill the game lacks is played as Steady by the server, so it is called that. */
+export function skillLabel(game, id) {
+  const skills = skillsFor(game);
+  return (Object.hasOwn(skills, id) ? skills[id] : skills.steady).name;
+}
+
+const TABLES = [
+  ['four13', '4 players', '13 cards each'],
+  ['three17', '3 players, 17 cards each', '1 card left over'],
+  ['three13', '3 players, 13 cards each', 'one hand of 13 is set aside'],
+];
+const LEFTOVERS = [['discard', 'Discard it'], ['diamond', 'To the 3♦ holder']];
+const FILLS = [[true, 'Fill with bots'], [false, 'Leave empty']];
+
+const knownGame = (id) => (Object.hasOwn(SEATS_BY_GAME, id) ? id : 'doudizhu');
+const titleOf = (def) => (def.id === 'blackjack' ? 'Ban Luck' : def.onlineName ?? def.name);
+const amount = (n) => n.toLocaleString('en-US');
+
+function pick(settings) {
+  const game = knownGame(settings?.game);
+  const d = defaultSettings(game);
+  const s = { ...d, ...settings };
+  return {
+    game,
+    big2Table: s.big2Table,
+    big2Leftover: s.big2Leftover,
+    fillBots: s.fillBots !== false,
+    botSkill: s.botSkill,
+    startingChips: Number(s.startingChips) || d.startingChips,
+  };
+}
+
+/** A pressed/unpressed choice. The label is a second line only where it says something. */
+function choice(label, sub, onclick) {
+  return el('button.rs-btn', { type: 'button', 'aria-pressed': 'false', onclick },
+    el('span', label), sub ? el('small', sub) : null);
+}
+
+const press = (node, on) => node.setAttribute('aria-pressed', on ? 'true' : 'false');
+
+function group(label, ...children) {
+  return el('div.rs-field', { role: 'group', 'aria-label': label }, el('p.rs-label', label), ...children);
+}
+
+export function createSettingsPanel({
+  mode, settings, money, onChange, onGame, disabled = false, pursesDiffer = false, notes,
+}) {
+  let state = { mode, disabled, pursesDiffer, notes };
+  let value = pick(settings);
+  let typing = false; // the Other box holds something not yet committed
+  let pending = null; // an amount waiting for "Reset everyone to N?"
+  let ui = null;
+  const node = el('div.rs');
+
+  const editable = () => state.mode !== 'guest' && !state.disabled;
+
+  /** Applies a host's change locally and, in a live room, reports just that field. */
+  function change(patch) {
+    if (!editable()) return;
+    Object.assign(value, patch);
+    render();
+    if (state.mode === 'host') onChange?.(patch);
+  }
+
+  function chooseGame(id) {
+    if (!editable() || id === value.game) return;
+    value.game = id;
+    value.startingChips = Math.max(minStackFor(id), value.startingChips);
+    pending = null;
+    render();
+    if (state.mode === 'host') onGame?.(id);
+  }
+
+  const clampStack = (n) => Math.min(SETTING_LIMITS.startingChips.max, Math.max(minStackFor(value.game), Math.round(n)));
+
+  /** The amount in the Other box, or null when it holds nothing usable. */
+  function typedStack() {
+    const raw = ui?.other.value.trim();
+    const n = Number(raw);
+    return raw && Number.isFinite(n) ? clampStack(n) : null;
+  }
+
+  function chooseStack(n, ask = 'keep') {
+    if (!editable()) return;
+    typing = false;
+    // Enter and the blur after it both land here; the second must do nothing.
+    if (n === pending) return;
+    if (n === value.startingChips) {
+      pending = null;
+      render();
+      return;
+    }
+    if (state.mode === 'host' && state.pursesDiffer) {
+      pending = n;
+      render();
+      if (ask === 'keep') ui.keep.focus();
+      return;
+    }
+    pending = null;
+    change({ startingChips: n });
+  }
+
+  function commitOther(ask) {
+    // A removed or disabled box still fires change in some browsers.
+    if (!editable() || !typing) return;
+    const n = typedStack();
+    if (n === null) {
+      typing = false;
+      render();
+      return;
+    }
+    chooseStack(n, ask);
+  }
+
+  function buildControls() {
+    const u = {};
+    u.games = onlineGames().map((def) => {
+      const btn = choice(titleOf(def), def.onlineSeatsLabel ?? `${SEATS_BY_GAME[def.id]} players`, () => chooseGame(def.id));
+      return [def.id, btn];
+    });
+    u.tables = TABLES.map(([id, label, sub]) => [id, choice(label, sub, () => {
+      if (value.big2Table !== id) change({ big2Table: id });
+    })]);
+    u.leftovers = LEFTOVERS.map(([id, label]) => [id, choice(label, null, () => {
+      if (value.big2Leftover !== id) change({ big2Leftover: id });
+    })]);
+    u.leftover = el('div.rs-sub.rs-grid.rs-grid--2', { role: 'group', 'aria-label': 'Card left over' },
+      u.leftovers.map(([, b]) => b));
+    u.tableField = group('Table', el('div.rs-grid', u.tables[0][1], u.tables[1][1], u.leftover, u.tables[2][1]));
+
+    u.fills = FILLS.map(([id, label]) => [id, choice(label, null, () => {
+      if (value.fillBots !== id) change({ fillBots: id });
+    })]);
+    u.fillField = group('Empty seats', el('div.rs-grid.rs-grid--2', u.fills.map(([, b]) => b)));
+
+    u.skill = el('select.input.rs-select', { 'aria-label': 'Bot strength' });
+    u.skill.addEventListener('change', () => change({ botSkill: u.skill.value }));
+    u.skillKey = '';
+    u.skillField = el('div.rs-field', el('p.rs-label', 'Bot strength'), u.skill);
+
+    u.presets = STACK_PRESETS.map((n) => [n, choice(amount(n), n === SUGGESTED_STACK ? 'suggested' : null, () => chooseStack(n))]);
+    u.other = el('input.input.rs-other', {
+      type: 'number', inputmode: 'numeric', step: 1, max: SETTING_LIMITS.startingChips.max,
+      placeholder: 'Other amount', 'aria-label': 'Other amount',
+    });
+    u.other.addEventListener('input', () => {
+      typing = true;
+      pending = null;
+      render();
+    });
+    u.other.addEventListener('change', () => commitOther('stay'));
+    // Typing and then emptying the box fires no change, which would leave no preset pressed.
+    u.other.addEventListener('blur', () => { if (typing && typedStack() === null) commitOther('stay'); });
+    u.other.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      commitOther('keep');
+    });
+    u.hint = el('p.rs-hint');
+    u.askText = el('span');
+    u.keep = el('button.btn', { type: 'button', onclick: () => { pending = null; typing = false; render(); } }, 'Keep');
+    u.reset = el('button.btn.btn--primary', {
+      type: 'button',
+      onclick: () => {
+        const n = pending;
+        pending = null;
+        if (n !== null) change({ startingChips: n });
+      },
+    }, 'Reset');
+    u.ask = el('div.rs-ask', { role: 'alert' }, u.askText, u.reset, u.keep);
+    u.resetAll = el('button.btn.rs-resetall', {
+      type: 'button',
+      // Sends the stack the room already has: the point is the reset itself.
+      onclick: () => { if (editable()) onChange?.({ startingChips: value.startingChips }); },
+    }, 'Reset everyone\'s coins');
+    u.coinField = group('Starting coins',
+      el('div.rs-grid.rs-grid--4', u.presets.map(([, b]) => b)), u.other, u.hint, u.ask, u.resetAll);
+
+    u.root = el('fieldset.rs-controls',
+      group('Game', el('div.rs-grid.rs-grid--2', u.games.map(([, b]) => b))),
+      u.tableField, u.fillField, u.skillField, u.coinField);
+    return u;
+  }
+
+  /** What the stack means in this game. */
+  function meaning(stack) {
+    const pot = potForStack(value.game, stack);
+    if (value.game === 'big2') return `Each card left in hand pays ${money(pot / 10)}`;
+    if (value.game === 'blackjack') {
+      const { min, max } = blackjackLimits({ pot });
+      return `Bets ${money(min)} to ${money(max)}`;
+    }
+    if (value.game === 'texas') {
+      const { small, big } = holdemBlinds(pot);
+      return `Blinds ${money(small, true)}/${money(big, true)}`;
+    }
+    return `Base stake ${money(pot)}`;
+  }
+
+  function skillShown() {
+    if (value.game === 'blackjack') return false;
+    if (value.game === 'texas' && !fillsBots(value)) return false;
+    return !(state.mode === 'host' && state.notes?.noBotSeats);
+  }
+
+  function renderControls() {
+    const u = ui;
+    u.root.disabled = state.disabled;
+    for (const [id, b] of u.games) press(b, id === value.game);
+
+    u.tableField.hidden = value.game !== 'big2';
+    for (const [id, b] of u.tables) press(b, id === value.big2Table);
+    u.leftover.hidden = value.big2Table !== 'three17';
+    for (const [id, b] of u.leftovers) press(b, id === value.big2Leftover);
+
+    u.fillField.hidden = !BOTS_OPTIONAL.includes(value.game);
+    for (const [id, b] of u.fills) press(b, id === value.fillBots);
+
+    u.skillField.hidden = !skillShown();
+    const skills = Object.entries(skillsFor(value.game));
+    const key = skills.map(([id]) => id).join();
+    if (key !== u.skillKey) {
+      u.skillKey = key;
+      clear(u.skill).append(...skills.map(([id, def]) => el('option', { value: id }, def.name)));
+    }
+    const skill = skills.some(([id]) => id === value.botSkill) ? value.botSkill : 'steady';
+    if (u.skill.value !== skill) u.skill.value = skill;
+
+    const min = minStackFor(value.game);
+    const shown = pending ?? value.startingChips;
+    for (const [n, b] of u.presets) {
+      b.hidden = n < min;
+      press(b, !typing && n === shown);
+    }
+    u.other.min = String(min);
+    if (!typing) {
+      const text = STACK_PRESETS.includes(shown) ? '' : String(shown);
+      if (u.other.value !== text) u.other.value = text;
+    }
+    const live = (typing ? typedStack() : null) ?? shown;
+    u.hint.textContent = `${meaning(live)}.${state.mode === 'host' ? ' Changing this resets everyone\'s coins.' : ''}`;
+    u.ask.hidden = pending === null;
+    if (pending !== null) u.askText.textContent = `Reset everyone to ${amount(pending)}?`;
+    u.resetAll.hidden = !(state.mode === 'host' && state.pursesDiffer && pending === null);
+  }
+
+  function summary() {
+    const def = onlineGames().find((g) => g.id === value.game);
+    const rows = [['Game', def ? titleOf(def) : value.game]];
+    if (value.game === 'big2') {
+      const [, label] = TABLES.find(([id]) => id === value.big2Table) ?? TABLES[0];
+      rows.push(['Table', value.big2Table === 'three17'
+        ? `${label}; ${value.big2Leftover === 'diamond' ? 'the spare card goes to the 3♦ holder' : 'the spare card is discarded'}`
+        : label]);
+    }
+    if (BOTS_OPTIONAL.includes(value.game)) rows.push(['Empty seats', value.fillBots ? 'Filled with bots' : 'Left empty']);
+    if (skillShown()) rows.push(['Bot strength', skillLabel(value.game, value.botSkill)]);
+    rows.push(['Starting coins', `${money(value.startingChips)}. ${meaning(value.startingChips)}.`]);
+    return el('dl.rs-summary', rows.map(([k, v]) => el('div', el('dt', k), el('dd', v))));
+  }
+
+  function render() {
+    if (state.mode === 'guest') {
+      ui = null;
+      typing = false;
+      pending = null;
+      clear(node).append(summary());
+      return;
+    }
+    if (!ui) {
+      ui = buildControls();
+      clear(node).append(ui.root);
+    }
+    renderControls();
+  }
+
+  render();
+
+  return {
+    node,
+    value: () => ({ ...value }),
+    update(next = {}) {
+      const before = value.game;
+      state = {
+        mode: next.mode ?? state.mode,
+        disabled: next.disabled ?? state.disabled,
+        pursesDiffer: next.pursesDiffer ?? state.pursesDiffer,
+        notes: next.notes ?? state.notes,
+      };
+      if (next.settings) value = pick(next.settings);
+      // The question only stands while there is still something to lose.
+      if (pending !== null && (state.mode !== 'host' || state.disabled || !state.pursesDiffer
+        || value.game !== before || pending === value.startingChips)) pending = null;
+      if (state.disabled) typing = false;
+      render();
+    },
+    destroy() {
+      ui = null;
+      typing = false;
+      pending = null;
+      clear(node);
+      node.remove();
+    },
+  };
+}

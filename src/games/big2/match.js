@@ -45,13 +45,17 @@ export function botTurn(state, rng) {
  * Play a whole hand with a bot in every seat.
  * @param {object} args
  * @param {string|number} args.seed
- * @param {string[]} args.skills four skill profile names, one per seat
+ * @param {string[]} args.skills skill profile names, one per seat (3 or 4)
+ * @param {number} [args.handSize] cards per hand, passed to createGame
+ * @param {'discard'|'diamond'} [args.leftover] passed to createGame
  * @param {number} [args.maxSteps] safety valve against a stuck table
  * @returns {{winner: number, cardsLeft: number[], steps: number}}
  */
-export function simulateGame({ seed, skills, maxSteps = 4_000 }) {
+export function simulateGame({ seed, skills, handSize, leftover, maxSteps = 4_000 }) {
   const state = createGame({
     seed,
+    handSize,
+    leftover,
     players: skills.map((name, seat) => {
       const skill = SKILLS[name] ?? SKILLS.steady;
       return { name: `${skill.name} ${seat}`, isHuman: false, skill };
@@ -73,10 +77,10 @@ export function simulateGame({ seed, skills, maxSteps = 4_000 }) {
  * Head-to-head record: how many hands each seat wins.
  * @returns {{games: number, wins: number[]}}
  */
-export function runSeries({ games = 100, skills, seedPrefix = 'series' }) {
-  const wins = [0, 0, 0, 0];
+export function runSeries({ games = 100, skills, handSize, leftover, seedPrefix = 'series' }) {
+  const wins = skills.map(() => 0);
   for (let i = 0; i < games; i++) {
-    const { winner } = simulateGame({ seed: `${seedPrefix}:${i}`, skills });
+    const { winner } = simulateGame({ seed: `${seedPrefix}:${i}`, skills, handSize, leftover });
     wins[winner] += 1;
   }
   return { games, wins };

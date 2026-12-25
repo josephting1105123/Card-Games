@@ -8,7 +8,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { WsConnection, acceptKey, attachWebSocket } from '../server/ws.js';
 import { RoomHub } from '../server/rooms.js';
 import { gameAdapter } from '../server/games.js';
-import { BIG2_MIN_STACK, BOT_SKILLS, C2S, S2C, potForStack, sanitiseSettings } from '../src/net/protocol.js';
+import { BIG2_MIN_STACK, BOT_SKILLS, C2S, S2C, dealProblem, potForStack, sanitiseSettings } from '../src/net/protocol.js';
 import { DEFAULT_ROOM_CURRENCY, SOLO_CURRENCY } from '../src/core/currency.js';
 import { ALPHABET, CODE_LENGTH, formatCode, generateCode, parseCode, socketUrlFor } from '../src/net/roomcode.js';
 import { legalPlays } from '../src/games/doudizhu/moves.js';
@@ -559,13 +559,16 @@ test('a full room gives a dropped member\'s seat to a newcomer, oldest drop firs
   t.after(() => host.stop());
 
   const alice = await connect(host);
-  alice.send({ t: 'create', name: 'Alice', settings: { humanSeats: 2 } });
+  alice.send({ t: 'create', name: 'Alice' });
   const created = await alice.next(S2C.ROOM);
   const code = created.room.code;
   const bob = await connect(host);
   bob.send({ t: 'join', code, name: 'Bob' });
   const joined = await bob.next(S2C.ROOM);
   await alice.until(S2C.ROOM, (m) => m.room.seats[1].name === 'Bob');
+  const cara = await connect(host);
+  cara.send({ t: 'join', code, name: 'Cara' });
+  await cara.next(S2C.ROOM);
 
   const dave = await connect(host);
   dave.send({ t: 'join', code, name: 'Dave' });
@@ -582,6 +585,7 @@ test('a full room gives a dropped member\'s seat to a newcomer, oldest drop firs
   late.send({ t: 'resume', code, token: joined.token });
   assert.equal((await late.next(S2C.ERROR)).code, 'resume_failed', 'the evicted seat can no longer be resumed');
   alice.close();
+  cara.close();
   dave.close();
   late.close();
 });
@@ -892,6 +896,10 @@ test('a newcomer resuming after a hand does not get the previous holder\'s hand 
   await alice.next(S2C.RESULT, 20_000);
   for (const stop of stops) stop();
 
+  // Joining takes a free seat first, so fill the third to make Dave take Bob's.
+  const cara = await connect(host);
+  cara.send({ t: 'join', code, name: 'Cara' });
+  await cara.next(S2C.ROOM);
   bob.close();
   await alice.until(S2C.ROOM, (m) => m.room.seats[1].connected === false);
   const dave = await connect(host);
@@ -914,6 +922,7 @@ test('a newcomer resuming after a hand does not get the previous holder\'s hand 
   await again.next(S2C.VIEW);
   await again.next(S2C.RESULT);
   alice.close();
+  cara.close();
   back.close();
   again.close();
 });
@@ -1074,7 +1083,8 @@ test('a Hold\'em seat taken after the hand does not show that seat\'s mucked car
       hub.handle(carol, { t: 'sit', seat: mucked.seat });
       const dave = conn();
       hub.handle(dave, { t: 'join', code: room.code, name: 'Dave' });
-      hub.disconnect(dave); // a plain drop re-broadcasts views
+      hub.disconnect(dave);
+      hub.broadcastViews(room); // any later re-broadcast must skip her too
       assert.equal(carol.data.seat, mucked.seat);
       assert.equal(carol.sent.filter((m) => m.t === S2C.VIEW).length, 0, 'no view of a hand she was not dealt into');
       checked = true;
@@ -1085,9 +1095,19 @@ test('a Hold\'em seat taken after the hand does not show that seat\'s mucked car
 });
 
 test('Hold\'em cannot be dealt with fewer than two funded players', () => {
-  const { canDeal } = gameAdapter('texas');
-  assert.equal(canDeal([{ chips: 0 }, { chips: 500 }, { chips: 0 }]), false);
-  assert.equal(canDeal([{ chips: 10 }, { chips: 500 }]), true);
+  const seat = (chips) => ({ taken: true, connected: true, chips });
+  const settings = { game: 'texas', fillBots: false };
+  assert.match(dealProblem(settings, [seat(0), seat(500), seat(0)]), /two players/);
+  assert.equal(dealProblem(settings, [seat(10), seat(500)]), null);
+
+  const { hub, conn } = directHub();
+  const alice = conn();
+  hub.handle(alice, { t: 'create', name: 'Alice', settings: { game: 'texas', fillBots: false } });
+  const room = hub.rooms.get(alice.data.room);
+  hub.handle(alice, { t: 'start' });
+  assert.match(alice.sent.at(-1).message, /two players/);
+  assert.equal(room.phase, 'lobby', 'a refusal, not a reset');
+  hub.close();
 });
 
 test('a Dou Di Zhu hand reveals all three hands in the last view, and not before', async (t) => {
@@ -1226,25 +1246,23 @@ test('a bid is refused in a Big Two room', async (t) => {
   alice.close();
 });
 
-test('humanSeats clamps to the seats the game has, and only set_game changes the game', async (t) => {
+test('a room has the seats its game has, and only set_game changes the game', async (t) => {
   const host = await startHub();
   t.after(() => host.stop());
 
   const big = await connect(host);
   big.send({ t: 'create', name: 'Big', settings: { game: 'big2', humanSeats: 9 } });
   const bigRoom = (await big.next(S2C.ROOM)).room;
-  assert.equal(bigRoom.settings.humanSeats, 4);
   assert.equal(bigRoom.seats.length, 4);
   big.send({ t: 'settings', settings: { game: 'doudizhu', pot: 50 } });
   const updated = (await big.until(S2C.ROOM, (m) => m.room.settings.pot === 50)).room;
   assert.equal(updated.settings.game, 'big2', 'a settings update cannot switch the game');
   assert.equal(updated.seats.length, 4);
   big.send({ t: 'seat_fill', humanSeats: 9 });
-  assert.equal((await big.until(S2C.ROOM, (m) => m.room.settings.humanSeats === 4)).room.seats.length, 4);
+  assert.match((await big.next(S2C.ERROR)).message, /unknown message/);
   big.send({ t: 'set_game', game: 'doudizhu' });
   const switched = (await big.until(S2C.ROOM, (m) => m.room.settings.game === 'doudizhu')).room;
   assert.equal(switched.seats.length, 3);
-  assert.equal(switched.settings.humanSeats, 3);
   assert.equal(switched.seats[0].name, 'Big');
   big.send({ t: 'set_game', game: 'poker' });
   assert.match((await big.next(S2C.ERROR)).message, /unknown game/);
@@ -1252,7 +1270,6 @@ test('humanSeats clamps to the seats the game has, and only set_game changes the
   const dou = await connect(host);
   dou.send({ t: 'create', name: 'Dou', settings: { game: 'doudizhu', humanSeats: 9 } });
   const douRoom = (await dou.next(S2C.ROOM)).room;
-  assert.equal(douRoom.settings.humanSeats, 3);
   assert.equal(douRoom.seats.length, 3);
 
   const odd = await connect(host);
@@ -1461,7 +1478,6 @@ test('switching Dou Di Zhu to Big Two seats the spectator and keeps every purse'
   assert.equal(switched.spectators.length, 0);
   assert.equal(switched.settings.pot, potForStack('big2', 2_500));
   assert.equal(switched.settings.startingChips, 2_500);
-  assert.equal(switched.settings.humanSeats, 4);
   assert.equal(switched.phase, 'lobby');
   assert.equal(room.departed.get('eve'), 400, 'a switch leaves the purses of people away alone');
 
@@ -1486,7 +1502,6 @@ test('switching Big Two to Dou Di Zhu stands one non-host down and keeps the hos
   assert.equal(switched.seats.length, 3);
   assert.equal(switched.seats[0].name, 'Alice');
   assert.deepEqual(switched.spectators.map((s) => s.name), ['Dan']);
-  assert.equal(switched.settings.humanSeats, 3);
   assert.equal(room.members.get(ids.Dan).seat, null);
   assert.equal(room.members.get(ids.Dan).conn.data.seat, null);
 
@@ -1512,6 +1527,9 @@ test('a spectator can sit in a bot seat and a player can stand, but only the hos
   t.after(() => host.stop());
   const { clients, ids } = await roomOf(host, ['Alice', 'Bob'], { game: 'doudizhu', humanSeats: 1 });
   const { Alice, Bob } = clients;
+  // Joining takes a free seat, so Bob stands up to be a spectator.
+  Bob.send({ t: 'stand' });
+  await Alice.until(S2C.ROOM, (m) => m.room.spectators.length === 1);
 
   Bob.send({ t: 'sit', seat: 0 });
   assert.match((await Bob.next(S2C.ERROR)).message, /taken/);
@@ -1521,7 +1539,6 @@ test('a spectator can sit in a bot seat and a player can stand, but only the hos
   Bob.send({ t: 'sit', seat: 1 });
   const sat = (await Alice.until(S2C.ROOM, (m) => m.room.seats[1].name === 'Bob')).room;
   assert.equal(sat.spectators.length, 0);
-  assert.equal(sat.settings.humanSeats, 2);
 
   Bob.send({ t: 'stand', id: ids.Alice });
   assert.match((await Bob.next(S2C.ERROR)).message, /only the room host/);
@@ -1759,6 +1776,8 @@ test('blackjack bets are clamped to the table limits and to the purse, and only 
   t.after(() => host.stop());
   const { clients, ids, room } = await roomOf(host, ['Alice', 'Bob', 'Cara'], { ...bjSettings, startingChips: 250 });
   const { Alice, Bob, Cara } = clients;
+  Cara.send({ t: 'stand' });
+  await Alice.until(S2C.ROOM, (m) => m.room.spectators.length === 1);
   assert.equal(room.members.get(ids.Cara).seat, null);
 
   const lobby = host.hub.describe(room);
@@ -2225,4 +2244,263 @@ test('again in the middle of a hand is ignored, and deals once the hand is over'
   alice.send({ t: 'again' });
   await alice.until(S2C.VIEW, (m) => m.hand === 2);
   alice.close();
+});
+
+// --- three seats, bots off, and settings between matches -------------------------
+
+/** A directHub room; the first name hosts. Every member gets a free seat. */
+function table(t, settings, names = ['Alice', 'Bob']) {
+  const { hub, conn, finished } = directHub();
+  t.after(() => hub.close());
+  const c = {};
+  for (const name of names) {
+    c[name] = conn();
+    if (name === names[0]) hub.handle(c[name], { t: 'create', name, settings });
+    else hub.handle(c[name], { t: 'join', code: c[names[0]].data.room, name });
+  }
+  const room = hub.rooms.get(c[names[0]].data.room);
+  const last = (name, type) => c[name].sent.findLast((m) => m.t === type);
+  const error = (name, message) => {
+    hub.handle(c[name], message);
+    return c[name].sent.at(-1).message;
+  };
+  return { hub, conn, finished, c, room, last, error };
+}
+
+/** Checks or calls in Hold'em, and plays a Ban Luck seat or banker box, whenever a view asks. */
+function playAlong(hub, c) {
+  c.onmsg = (m) => {
+    if (m.t !== S2C.VIEW) return;
+    const v = m.view;
+    let move = null;
+    if (v.game === 'blackjack') {
+      if (v.you.openable.length) move = { t: 'bj_open', seat: v.you.openable[0] };
+      else if (v.you.canBankerHit) move = { t: 'bj_hit' };
+      else if (v.you.canStand) move = { t: 'bj_stand' };
+      else if (v.you.canHit) move = { t: 'bj_hit' };
+    } else if (v.phase !== 'finished' && v.turn === v.seat && v.legal) {
+      move = { t: C2S.HOLDEM_ACT, action: { type: v.legal.canCheck ? 'check' : 'call' } };
+    }
+    if (move) setTimeout(() => hub.handle(c, move), 0);
+  };
+}
+
+const holdemOff = { game: 'texas', fillBots: false, pot: 10, startingChips: 1_000 };
+const bjOff = { game: 'blackjack', fillBots: false, pot: 10, startingChips: 1_000 };
+
+for (const [big2Table, hand, aside] of [['three17', 17, 1], ['three13', 13, 13]]) {
+  test(`a ${big2Table} Big Two room deals three seats and settles them`, async (t) => {
+    const { hub, c, room, last, finished } = table(t, { game: 'big2', big2Table, startingChips: 1_000, botSkill: 'casual' }, ['Alice']);
+    assert.equal(room.seats.length, 3);
+    // Alice stays connected: a room with nobody in it stops its bots.
+    c.Alice.onmsg = (m) => {
+      const v = m.t === S2C.VIEW ? m.view : null;
+      if (!v || v.phase !== 'playing' || v.turn !== v.seat) return;
+      const [move] = bigTwoPlays(v.you.hand, v.trick?.combo ?? null, { mustInclude: v.leadMustInclude });
+      setTimeout(() => hub.handle(c.Alice, move ? { t: 'play', cards: move.cards.map((card) => card.id) } : { t: 'pass' }), 0);
+    };
+    hub.handle(c.Alice, { t: 'start' });
+    const { view } = last('Alice', S2C.VIEW);
+    assert.equal(view.you.hand.length >= hand, true);
+    assert.equal(view.players.length, 3);
+    assert.equal(view.setAside, aside);
+    await finished(room);
+    assert.equal(room.lastResult.rows.length, 3);
+    assert.equal(room.lastResult.hand, 1, 'the result names its hand');
+  });
+}
+
+test('the diamond rule hands the odd card out instead of setting it aside', (t) => {
+  const { hub, c, last } = table(t, { game: 'big2', big2Table: 'three17', big2Leftover: 'diamond' }, ['Alice']);
+  hub.handle(c.Alice, { t: 'start' });
+  assert.equal(last('Alice', S2C.VIEW).view.setAside, 0);
+});
+
+test('with bots off a member away at the deal sits out, resumes without controls and keeps their purse', async (t) => {
+  for (const settings of [holdemOff, bjOff]) {
+    const { hub, conn, c, room, last, error, finished } = table(t, settings, ['Alice', 'Bob', 'Cara']);
+    const bobId = c.Bob.data.member;
+    const { token } = room.members.get(bobId);
+    hub.disconnect(c.Bob);
+    assert.equal(last('Alice', S2C.ROOM).room.seats[1].filler, 'empty');
+    assert.equal(last('Alice', S2C.ROOM).room.seats[0].filler, null);
+    playAlong(hub, c.Alice);
+    playAlong(hub, c.Cara);
+    // Held until Bob is back, so the hand is still running when he is.
+    const [onAlice, onCara] = [c.Alice.onmsg, c.Cara.onmsg];
+    c.Alice.onmsg = c.Cara.onmsg = undefined;
+    hub.options.makeSeed = () => 'resume-0';
+    hub.handle(c.Alice, { t: 'start' });
+    assert.equal(room.phase, 'playing');
+    assert.equal(room.state.players[1].empty, true);
+    assert.equal(room.chips.has('empty-1'), false);
+    const bob = conn();
+    hub.handle(bob, { t: 'resume', code: room.code, token });
+    const view = bob.sent.findLast((m) => m.t === S2C.VIEW).view;
+    const bj = view.game === 'blackjack';
+    if (!bj) {
+      assert.equal(view.players[1].empty, true);
+      assert.equal(view.legal, null);
+    } else {
+      assert.equal(view.seats[0], null);
+      assert.deepEqual(view.you, { canRun: false, canHit: false, canStand: false, canBankerHit: false, openable: [] });
+    }
+    const move = bj ? { t: 'bj_hit' } : { t: C2S.HOLDEM_ACT, action: { type: 'call' } };
+    hub.handle(bob, move);
+    assert.equal(bob.sent.at(-1).message, 'you join from the next hand');
+
+    // Away at the deal, resumed, then gone mid-hand: the purse is filed, not lost.
+    room.chips.set(bobId, 777);
+    hub.handle(bob, { t: 'leave' });
+    assert.equal(room.departed.get('bob'), 777);
+    assert.equal(room.chips.has(bobId), false);
+    [c.Alice.onmsg, c.Cara.onmsg] = [onAlice, onCara];
+    for (const name of ['Alice', 'Cara']) c[name].onmsg(last(name, S2C.VIEW));
+    await finished(room);
+    assert.equal(room.lastResult.rows.some((row) => row.name === 'Bob' || row.seat === 1), false);
+    assert.equal(room.departed.get('bob'), 777);
+    const again = conn();
+    hub.handle(again, { t: 'join', code: room.code, name: 'Bob' });
+    assert.equal(room.chips.get(again.data.member), 777);
+  }
+});
+
+test('everyone but one leaving mid-hand still settles and files their purses', async (t) => {
+  for (const settings of [holdemOff, bjOff]) {
+    const { hub, c, room, finished } = table(t, settings, ['Alice', 'Bob', 'Cara']);
+    hub.options.makeSeed = () => 'resume-0';
+    playAlong(hub, c.Alice);
+    hub.handle(c.Alice, { t: 'start' });
+    hub.handle(c.Bob, { t: 'leave' });
+    hub.handle(c.Cara, { t: 'leave' });
+    await finished(room);
+    const rows = Object.fromEntries(room.lastResult.rows.map((row) => [row.name.replace(' (bot)', ''), row]));
+    assert.equal(room.departed.get('bob'), rows.Bob.chips);
+    assert.equal(room.departed.get('cara'), rows.Cara.chips);
+    assert.equal(room.chips.size, 1, 'nothing is left keyed by a leaver');
+    assert.equal(rows.Alice.chips + rows.Bob.chips + rows.Cara.chips, 3_000);
+    assert.equal(room.lastResult.rows.reduce((sum, row) => sum + row.delta, 0), 0);
+  }
+});
+
+test('a table that shrinks to three keeps the host and stands one down; growing back seats them', (t) => {
+  const names = ['Alice', 'Bob', 'Cara', 'Dan'];
+  const { hub, c, room } = table(t, { game: 'big2' }, names);
+  hub.handle(c.Alice, { t: 'settings', settings: { big2Table: 'three13' } });
+  assert.equal(room.seats.length, 3);
+  assert.equal(room.members.get(c.Alice.data.member).seat, 0);
+  assert.equal(room.members.get(c.Dan.data.member).seat, null);
+  assert.equal(c.Dan.data.seat, null);
+  hub.handle(c.Alice, { t: 'settings', settings: { big2Table: 'four13' } });
+  assert.equal(room.seats.length, 4);
+  assert.equal(room.seats[3], c.Dan.data.member);
+  assert.equal(c.Dan.data.seat, 3);
+});
+
+test('settings are the host\'s, wait for the hand to end, and move purses only with a new stack', async (t) => {
+  const { hub, c, room, error, finished } = table(t, holdemOff);
+  assert.match(error('Bob', { t: 'settings', settings: { fillBots: true } }), /host/);
+  playAlong(hub, c.Alice);
+  playAlong(hub, c.Bob);
+  hub.handle(c.Alice, { t: 'start' });
+  assert.equal(error('Alice', { t: 'settings', settings: { botSkill: 'casual' } }), 'finish the hand before changing the settings');
+  await finished(room);
+
+  const bob = c.Bob.data.member;
+  room.chips.set(bob, 321);
+  room.departed.set('eve', 400);
+  room.bets.set(bob, 30);
+  hub.handle(c.Alice, { t: 'settings', settings: { botSkill: 'casual' } });
+  assert.equal(room.phase, 'lobby');
+  assert.equal(room.state, null);
+  assert.equal(room.lastResult, null);
+  assert.equal(room.settings.botSkill, 'casual');
+  assert.equal(room.settings.fillBots, false);
+  assert.equal(room.settings.pot, 10);
+  assert.deepEqual([room.chips.get(bob), room.departed.get('eve'), room.bets.get(bob)], [321, 400, 30]);
+
+  hub.handle(c.Alice, { t: 'settings', settings: { startingChips: 50 } });
+  assert.equal(room.settings.startingChips, 200, 'lifted to the Hold\'em floor');
+  assert.equal(room.settings.pot, potForStack('texas', 200));
+  assert.deepEqual([room.chips.get(bob), room.departed.size, room.bets.size], [200, 0, 0]);
+});
+
+test('a disconnect after the hand sends no views', async (t) => {
+  const { hub, c, room, finished } = table(t, holdemOff, ['Alice', 'Bob', 'Cara']);
+  for (const name of ['Alice', 'Bob', 'Cara']) playAlong(hub, c[name]);
+  hub.handle(c.Alice, { t: 'start' });
+  await finished(room);
+  const views = () => c.Alice.sent.filter((m) => m.t === S2C.VIEW).length;
+  const before = views();
+  hub.disconnect(c.Cara);
+  assert.equal(views(), before);
+});
+
+test('the Hold\'em button moves on across a return to the room', async (t) => {
+  const { hub, c, room, finished } = table(t, holdemOff);
+  playAlong(hub, c.Alice);
+  playAlong(hub, c.Bob);
+  hub.handle(c.Alice, { t: 'start' });
+  const first = room.state.button;
+  await finished(room);
+  hub.handle(c.Alice, { t: 'to_lobby' });
+  hub.handle(c.Alice, { t: 'start' });
+  assert.notEqual(room.state.button, first);
+});
+
+test('ten hands with bots off conserve the coins', async (t) => {
+  for (const settings of [holdemOff, bjOff]) {
+    const { hub, c, room, finished } = table(t, settings, ['Alice', 'Bob', 'Cara']);
+    for (const name of ['Alice', 'Bob', 'Cara']) playAlong(hub, c[name]);
+    for (let hand = 0; hand < 10; hand++) {
+      hub.handle(c.Alice, { t: hand ? 'again' : 'start' });
+      await finished(room);
+      assert.equal(room.lastResult.hand, hand + 1);
+      assert.equal(room.lastResult.rows.length, 3, 'empty chairs get no row');
+      assert.equal(room.lastResult.rows.reduce((sum, row) => sum + row.delta, 0), 0);
+    }
+    assert.equal(room.chips.size, 3);
+    assert.equal([...room.chips.values()].reduce((sum, chips) => sum + chips, 0), 3_000);
+  }
+});
+
+test('Ban Luck with bots off has a house banker, empty player seats and a refusal with nobody betting', (t) => {
+  const { hub, c, room, last, error } = table(t, bjOff, ['Alice']);
+  assert.equal(last('Alice', S2C.ROOM).room.blocked, 'Ban Luck needs someone in a player seat');
+  assert.equal(error('Alice', { t: 'start' }), 'Ban Luck needs someone in a player seat');
+  hub.handle(c.Alice, { t: 'sit', seat: 2 });
+  const lobby = last('Alice', S2C.ROOM).room;
+  assert.equal(lobby.blocked, null);
+  assert.deepEqual(lobby.seats.map((s) => s.filler), ['bot', 'empty', null, 'empty', 'empty']);
+  hub.options.makeSeed = () => 'resume-0';
+  hub.handle(c.Alice, { t: 'start' });
+  assert.deepEqual(room.state.players.map((p) => p.empty), [false, true, false, true, true]);
+  assert.equal(room.state.round.players.filter(Boolean).length, 1);
+});
+
+test('a junk amount in a settings change leaves the stack, pot and purses alone', (t) => {
+  const { hub, c, room } = table(t, holdemOff);
+  const bob = c.Bob.data.member;
+  room.chips.set(bob, 1_777);
+  room.departed.set('cara', 40);
+  for (const junk of ['', ' ', null, [], false, true, 'abc', {}]) {
+    for (const key of ['startingChips', 'pot']) {
+      hub.handle(c.Alice, { t: 'settings', settings: { [key]: junk } });
+      const label = `${key}: ${JSON.stringify(junk)}`;
+      assert.equal(room.settings.startingChips, 1_000, label);
+      assert.equal(room.settings.pot, 10, label);
+      assert.equal(room.chips.get(bob), 1_777, label);
+      assert.equal(room.departed.get('cara'), 40, label);
+    }
+  }
+});
+
+test('shrinking to three seats benches a dropped player before a connected one', (t) => {
+  const { hub, c, room } = table(t, { game: 'big2', startingChips: 1_000 }, ['Alice', 'Bob', 'Cara', 'Dan']);
+  const ids = Object.fromEntries(Object.entries(c).map(([name, conn]) => [name, conn.data.member]));
+  hub.disconnect(c.Bob);
+  hub.handle(c.Alice, { t: 'settings', settings: { big2Table: 'three17' } });
+  assert.deepEqual(room.seats, [ids.Alice, ids.Dan, ids.Cara]);
+  assert.equal(room.members.get(ids.Bob).seat, null);
+  assert.equal(room.chips.get(ids.Bob), 1_000);
 });

@@ -4,7 +4,7 @@
  * The bot only ever reads a seat view (own hand, opponents' card counts, the
  * live trick, history). Every play in Big Two lands face up, so the history is
  * a complete record of what is gone: the 52-card deck minus our own hand minus
- * every card played is exactly what the three other hands hold between them.
+ * every card played is what the other hands and any set-aside cards hold.
  * Counting that pool is fair game and it is what the upper tiers use — to know
  * a lead can no longer be topped (unanswerable), and to guess the hidden hands.
  *
@@ -42,7 +42,7 @@
  * Search
  * ------
  * The heuristic cannot see what an opponent will hold, so the top two tiers
- * run determinized Monte Carlo: deal the unseen pool to the three hidden hands
+ * run determinized Monte Carlo: deal the unseen pool to the hidden hands
  * (matching their known card counts), play each shortlisted move out to the end
  * of the hand in every sampled deal, and keep the move with the best mean chip
  * payout. The same deals are used for every candidate (common random numbers),
@@ -65,7 +65,6 @@
 
 import { countByRank, groupByRank, makeDeck52 } from '../../core/cards.js';
 import { makeRng, shuffle, weightedPick } from '../../core/rng.js';
-import { SEATS } from './engine.js';
 import {
   Combo, STRAIGHT_WINDOWS, SUIT_ORDER, beats, cardValue, classify, fiveCardStrength,
 } from './rules.js';
@@ -266,7 +265,7 @@ function protectedCardIds(hand) {
 
 // --- card counting -----------------------------------------------------------
 
-/** Every card that is neither in our hand nor already played: the three hidden hands, pooled. */
+/** Every card that is neither in our hand nor already played: hidden hands and set-aside cards, pooled. */
 export function unseenCards(view) {
   const gone = new Set();
   for (const c of view.you.hand) gone.add(c.id);
@@ -330,7 +329,7 @@ function fiveCardBeatable(unseen, combo) {
 
 /**
  * True when nothing the other seats can hold beats `combo`, so playing it wins
- * the trick and the lead. The pool is the three hidden hands pooled, so a pair
+ * the trick and the lead. The pool is every unseen card pooled, so a pair
  * that only two *different* opponents could jointly answer still reads as
  * answerable: the check errs towards "someone might".
  * @param {{size: number, key: number, type: string}} combo
@@ -360,7 +359,7 @@ function scoreMove(view, skill, move, protectedIds, unseen) {
   if (estimatePlays(remaining) === 1) score += W.nearWin;
 
   const seat = view.seat;
-  const next = view.players[(seat + 1) % SEATS];
+  const next = view.players[(seat + 1) % view.players.length];
   // The one tactic worth hard-coding rather than trusting the shape heuristic
   // to find on its own: with the very next seat down to their last card and a
   // single to beat, spending the strongest single denies them the chance to
@@ -423,9 +422,9 @@ export function passEvents(view) {
     if (current && current.size <= 2 && h.seat !== view.seat) {
       events.push({ seat: h.seat, idx: i, size: current.size, key: current.key, later: null });
     }
-    if (++passes >= SEATS - 1) { current = null; passes = 0; }
+    if (++passes >= view.players.length - 1) { current = null; passes = 0; }
   }
-  const later = [[], [], [], []];
+  const later = view.players.map(() => []);
   let e = events.length - 1;
   for (let i = history.length - 1; i >= 0 && e >= 0; i--) {
     const h = history[i];
@@ -467,8 +466,8 @@ function passFactor(hand, ev) {
 }
 
 /**
- * One deal of the unseen pool to the three hidden hands, sized by their known
- * card counts. Several uniform deals are drawn and one is kept in proportion to
+ * One deal of the unseen pool to the hidden hands, sized by their known
+ * card counts; anything left over stands for the set-aside cards. Several uniform deals are drawn and one is kept in proportion to
  * how well it explains the passes in the history; a bounded number of draws,
  * so the cost is fixed whatever the history looks like.
  * @returns {{hands: object[][], groups: (object[]|null)[]}} hands ascending by card value; ours is null
@@ -479,9 +478,9 @@ export function sampleWorld(view, unseen, events, rng) {
   const weights = [];
   for (let t = 0; t < tries; t++) {
     const pool = shuffle(unseen.slice(), rng);
-    const hands = [null, null, null, null];
+    const hands = view.players.map(() => null);
     let at = 0;
-    for (let s = 0; s < SEATS; s++) {
+    for (let s = 0; s < view.players.length; s++) {
       if (s === view.seat) continue;
       const n = view.players[s].cards;
       hands[s] = pool.slice(at, at + n);
@@ -494,7 +493,7 @@ export function sampleWorld(view, unseen, events, rng) {
   }
   const hands = tries === 1 ? deals[0] : weightedPick(rng, deals, weights);
   for (const hand of hands) if (hand) hand.sort(byValue);
-  return { hands, groups: [null, null, null, null] };
+  return { hands, groups: view.players.map(() => null) };
 }
 
 // --- rollouts ----------------------------------------------------------------
@@ -558,22 +557,22 @@ function rollPlay(st, s, combo, gi) {
   st.trick = { combo, seat: s };
   st.passes = 0;
   if (seat.cards.length === 0) st.winner = s;
-  else st.turn = (s + 1) % SEATS;
+  else st.turn = (s + 1) % st.seats.length;
 }
 
 function rollPass(st, s) {
-  if (++st.passes >= SEATS - 1) {
+  if (++st.passes >= st.seats.length - 1) {
     st.turn = st.trick.seat;
     st.trick = null;
     st.passes = 0;
   } else {
-    st.turn = (s + 1) % SEATS;
+    st.turn = (s + 1) % st.seats.length;
   }
 }
 
 function minOpponentCards(st, s) {
   let low = 99;
-  for (let o = 0; o < SEATS; o++) if (o !== s) low = Math.min(low, st.seats[o].cards.length);
+  for (let o = 0; o < st.seats.length; o++) if (o !== s) low = Math.min(low, st.seats[o].cards.length);
   return low;
 }
 
@@ -601,7 +600,7 @@ function rollRespond(st, s) {
   if (cur.size === 1) {
     // A one-card seat still to act can only be stopped by the top single.
     let oneCardToAct = false;
-    for (let o = (s + 1) % SEATS; o !== st.trick.seat; o = (o + 1) % SEATS) {
+    for (let o = (s + 1) % st.seats.length; o !== st.trick.seat; o = (o + 1) % st.seats.length) {
       if (st.seats[o].cards.length === 1) oneCardToAct = true;
     }
     if (oneCardToAct) {
@@ -656,7 +655,7 @@ function rollRespond(st, s) {
 function rollout(view, world, cand, ctx) {
   const me = view.seat;
   const seats = [];
-  for (let s = 0; s < SEATS; s++) {
+  for (let s = 0; s < view.players.length; s++) {
     seats.push(s === me
       ? { cards: cand.rest.slice(), groups: cand.groups(), pristine: false }
       : { cards: world.hands[s].slice(), groups: null, pristine: true });
@@ -667,7 +666,7 @@ function rollout(view, world, cand, ctx) {
     st.trick = { combo: cand.move, seat: me };
     st.passes = 0;
     if (seats[me].cards.length === 0) st.winner = me;
-    else st.turn = (me + 1) % SEATS;
+    else st.turn = (me + 1) % seats.length;
   } else {
     rollPass(st, me);
   }
@@ -682,7 +681,7 @@ function rollout(view, world, cand, ctx) {
   if (st.winner < 0) return 0;
   if (st.winner === me) {
     let pot = 0;
-    for (let s = 0; s < SEATS; s++) pot += seats[s].cards.length;
+    for (let s = 0; s < seats.length; s++) pot += seats[s].cards.length;
     return pot;
   }
   return -seats[me].cards.length;
@@ -699,7 +698,8 @@ function searchPick(view, skill, ranked) {
   const unseen = unseenCards(view);
   let hidden = 0;
   for (const p of view.players) if (p.seat !== view.seat) hidden += p.cards;
-  if (hidden !== unseen.length) return null;
+  // Set-aside cards are unseen too, but in nobody's hand.
+  if (hidden + (view.setAside ?? 0) !== unseen.length) return null;
 
   const picks = [];
   let plays = 0;

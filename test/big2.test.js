@@ -651,3 +651,199 @@ test('no illegal move across 30 full all-grandmaster hands', () => {
     assert.equal(bad.length, 0, `seed gm-full:${i}: ${bad.length} illegal decision(s)`);
   }
 });
+
+// --- three seats ---------------------------------------------------------------
+
+const THREE_MODES = [
+  { label: '17 cards, leftover discarded', handSize: 17, leftover: 'discard' },
+  { label: '17 cards, leftover to the 3 of diamonds', handSize: 17, leftover: 'diamond' },
+  { label: '13 cards, one hand discarded', handSize: 13, leftover: 'discard' },
+];
+const ALL_MODES = [...THREE_MODES, { label: 'four seats', seats: 4, handSize: 13, leftover: 'discard' }];
+const seatsOf = (n, skill = null) => Array.from({ length: n }, (_, i) => ({ name: `p${i}`, skill }));
+const deal = (mode, seed, skill) => createGame({
+  seed, players: seatsOf(mode.seats ?? 3, skill), handSize: mode.handSize, leftover: mode.leftover,
+});
+const is3 = (suit) => (x) => x.rank === 3 && x.suit === suit;
+/** Every card id reachable anywhere inside a view. */
+function idsIn(value, out = new Set()) {
+  if (value && typeof value === 'object') {
+    if (typeof value.id === 'number') out.add(value.id);
+    for (const child of Object.values(value)) idsIn(child, out);
+  }
+  return out;
+}
+
+test('createGame rejects a seat count, hand size or leftover rule it cannot deal', () => {
+  assert.throws(() => createGame({ seed: 'x', players: seatsOf(2) }));
+  assert.throws(() => createGame({ seed: 'x', players: seatsOf(5) }));
+  assert.throws(() => createGame({ seed: 'x', players: seatsOf(4), handSize: 17 }));
+  assert.throws(() => createGame({ seed: 'x', players: seatsOf(3), handSize: 18 }));
+  assert.throws(() => createGame({ seed: 'x', players: seatsOf(3), leftover: 'keep' }));
+});
+
+test('200 seeds per mode conserve 52 cards and the lead seat holds the lowest dealt card', () => {
+  for (const mode of ALL_MODES) {
+    for (let i = 0; i < 200; i++) {
+      const state = deal(mode, `three-deal:${i}`);
+      const dealt = state.hands.flat();
+      assert.equal(new Set([...dealt, ...state.setAside].map((x) => x.id)).size, 52, mode.label);
+      assert.equal(cardsInPlay(state), 52, mode.label);
+      assert.ok(state.hands[state.turn].some((x) => x.id === state.leadMustInclude), mode.label);
+      assert.equal(state.leadMustInclude, dealt.reduce((a, b) => (cardValue(b) < cardValue(a) ? b : a)).id);
+      const sizes = state.hands.map((h) => h.length).sort((a, b) => a - b);
+      if (mode.leftover === 'diamond') {
+        assert.deepEqual(sizes, [17, 17, 18]);
+        assert.equal(state.setAside.length, 0);
+        assert.ok(state.hands.find((h) => h.length === 18).some(is3('diamond')), 'the 18-card hand holds the 3d');
+      } else {
+        assert.deepEqual(sizes, state.hands.map(() => mode.handSize));
+      }
+    }
+  }
+});
+
+test('leftover 3 of diamonds goes to the 3 of clubs holder, who then leads with it', () => {
+  let found = 0;
+  for (let i = 0; i < 2000 && found < 3; i++) {
+    const aside = deal(THREE_MODES[0], `odd-3d:${i}`);
+    if (!is3('diamond')(aside.setAside[0])) continue;
+    found += 1;
+    const clubSeat = aside.hands.findIndex((h) => h.some(is3('club')));
+    const given = deal(THREE_MODES[1], `odd-3d:${i}`);
+    assert.equal(given.hands[clubSeat].length, 18);
+    assert.ok(given.hands[clubSeat].some(is3('diamond')));
+    assert.equal(given.turn, clubSeat);
+    assert.equal(given.leadMustInclude, card(3, 'diamond').id);
+  }
+  assert.ok(found > 0, 'no seed set the 3d aside');
+});
+
+test('with the 3 of diamonds set aside the next lowest card opens, and the error names it', () => {
+  let checked = 0;
+  for (let i = 0; i < 400; i++) {
+    const state = deal(THREE_MODES[2], `no-3d:${i}`);
+    if (!state.setAside.some(is3('diamond')) || state.setAside.some(is3('club'))) continue;
+    checked += 1;
+    const lead = card(3, 'club');
+    assert.equal(state.leadMustInclude, lead.id);
+    const other = state.hands[state.turn].find((x) => x.id !== lead.id);
+    assert.match(play(state, state.turn, [other]).error, /must include the 3 of clubs/);
+    assert.equal(play(state, state.turn, [lead]).ok, true);
+  }
+  assert.ok(checked > 0);
+});
+
+test('two passes clear a three-seat trick', () => {
+  const state = deal(THREE_MODES[2], 'three-clear');
+  const leader = state.turn;
+  assert.equal(play(state, leader, [state.leadMustInclude]).ok, true);
+  assert.equal(pass(state, state.turn).ok, true);
+  assert.notEqual(state.trick, null);
+  assert.equal(pass(state, state.turn).ok, true);
+  assert.equal(state.trick, null);
+  assert.equal(state.turn, leader);
+  assert.deepEqual(passEvents(seatView(state, leader)).map((e) => e.seat), [(leader + 1) % 3, (leader + 2) % 3]);
+});
+
+test('20 hands per three-seat mode finish, and no view ever shows a set-aside card', () => {
+  const skills = ['grandmaster', 'expert', 'novice'];
+  for (const mode of THREE_MODES) {
+    for (let i = 0; i < 20; i++) {
+      const state = deal(mode, `three-hand:${i}`);
+      state.players.forEach((p, s) => { p.skill = SKILLS[skills[(s + i) % 3]]; });
+      const hidden = new Set(state.setAside.map((x) => x.id));
+      const check = () => {
+        for (let s = 0; s < 3; s++) {
+          const view = seatView(state, s);
+          assert.equal(view.setAside, hidden.size);
+          for (const id of idsIn(view)) assert.ok(!hidden.has(id), `${mode.label}: set-aside card ${id} in a view`);
+        }
+      };
+      const rng = makeRng(`three-hand:${i}:play`);
+      let guard = 0;
+      check();
+      while (state.phase !== Phase.FINISHED) {
+        assert.ok(++guard < 2000, 'hand did not terminate');
+        assert.notEqual(botTurn(state, rng).kind, 'fallback', mode.label);
+        check();
+      }
+      assert.equal(cardsInPlay(state), 52);
+      assert.equal(settle(state, 3).payouts.reduce((a, b) => a + b, 0), 0);
+    }
+  }
+});
+
+test('three-seat rollout deals give each opponent their own count and leave the set-aside share undealt', () => {
+  for (const mode of THREE_MODES) {
+    let checked = 0;
+    for (let i = 0; i < 10; i++) {
+      const state = deal(mode, `three-world:${i}`, SKILLS.expert);
+      const rng = makeRng(`three-world:${i}:play`);
+      for (let n = 0; n < 4 + i * 2 && state.phase === Phase.PLAYING; n++) botTurn(state, rng);
+      if (state.phase !== Phase.PLAYING) continue;
+      checked += 1;
+      const view = seatView(state, state.turn);
+      const unseen = unseenCards(view);
+      const { hands } = sampleWorld(view, unseen, passEvents(view), rng);
+      assert.equal(hands.length, 3);
+      assert.equal(hands[view.seat], null);
+      const others = hands.filter(Boolean).flat();
+      assert.equal(new Set(others.map((x) => x.id)).size, others.length);
+      for (let s = 0; s < 3; s++) if (s !== view.seat) assert.equal(hands[s].length, view.players[s].cards);
+      assert.equal(unseen.length - others.length, view.setAside, mode.label);
+    }
+    assert.ok(checked >= 5, `${mode.label}: only ${checked} views`);
+  }
+});
+
+test('the search still runs when cards are set aside', () => {
+  // With the search bailing out, grandmaster would match its own heuristic on every position.
+  const heuristic = { ...SKILLS.grandmaster, search: null };
+  for (const mode of THREE_MODES) {
+    let differs = 0;
+    for (let i = 0; i < 40 && !differs; i++) {
+      const state = deal(mode, `three-search:${i}`, SKILLS.expert);
+      const rng = makeRng(`three-search:${i}:play`);
+      for (let n = 0; n < i % 12 && state.phase === Phase.PLAYING; n++) botTurn(state, rng);
+      if (state.phase !== Phase.PLAYING) continue;
+      const view = seatView(state, state.turn);
+      const a = bestMove(view, SKILLS.grandmaster);
+      const b = bestMove(view, heuristic);
+      if (JSON.stringify(a) !== JSON.stringify(b)) differs += 1;
+    }
+    assert.ok(differs > 0, `${mode.label}: the search never changed a decision`);
+  }
+});
+
+test('grandmaster decision time with an 18-card hand stays under 700 ms', () => {
+  let slowest = 0;
+  for (let i = 0; i < 8; i++) {
+    const state = deal(THREE_MODES[1], `three-time:${i}`, SKILLS.grandmaster);
+    assert.equal(state.hands[state.turn].length, 18);
+    const rng = makeRng(`three-time:${i}:play`);
+    while (state.phase === Phase.PLAYING) {
+      const start = performance.now();
+      botTurn(state, rng);
+      slowest = Math.max(slowest, performance.now() - start);
+    }
+  }
+  console.log(`[big2] slowest three-seat grandmaster decision: ${slowest.toFixed(1)} ms`);
+  assert.ok(slowest < 700, `${slowest.toFixed(1)} ms`);
+});
+
+test('runSeries counts one win column per seat in a three-seat series', () => {
+  const { wins } = runSeries({ games: 6, skills: ['sharp', 'sharp', 'sharp'], handSize: 17, leftover: 'diamond' });
+  assert.equal(wins.length, 3);
+  assert.equal(wins.reduce((a, b) => a + b, 0), 6);
+});
+
+test('with cards set aside, only the seat on lead is told the required card', () => {
+  for (const mode of THREE_MODES) {
+    const state = deal(mode, 'lead-view', SKILLS.steady);
+    for (let seat = 0; seat < 3; seat++) {
+      const told = seat === state.turn || state.setAside.length === 0;
+      assert.equal(seatView(state, seat).leadMustInclude, told ? state.leadMustInclude : null, `${mode.label} seat ${seat}`);
+    }
+  }
+});

@@ -440,6 +440,8 @@ export class HoldemView {
   setBankroll(value) {
     this.meta.bankroll = value;
     this.nodes.bankPill.querySelector('b').textContent = this.fmt(value);
+    // An empty seat's stack pill shows the bankroll, so it follows.
+    if (this.sv) this.renderHud();
   }
 
   /**
@@ -547,6 +549,14 @@ export class HoldemView {
     const finished = sv.phase === Phase.FINISHED;
     sv.players.forEach((p, index) => {
       const seat = this.seatNodes[index];
+      // Toggled here, not in ensureSeats: a seat can fill between hands.
+      const empty = p.empty === true;
+      seat.wrap.hidden = empty;
+      if (empty) {
+        seat.bet.hidden = true;
+        this.renderSeatCards(seat, p, index);
+        return;
+      }
       const out = p.sittingOut;
       seat.avatar.textContent = (p.name || '?').slice(0, 1).toUpperCase();
       seat.name.textContent = p.name;
@@ -587,7 +597,7 @@ export class HoldemView {
 
   renderSeatCards(seat, p, index) {
     let kind = 'none';
-    if (seat.slot !== 'self' && !p.sittingOut && !p.folded) {
+    if (seat.slot !== 'self' && !p.empty && !p.sittingOut && !p.folded) {
       kind = p.hole ? `face:${p.hole.map((c) => c.id).join(',')}` : 'back';
     }
     if (kind !== seat.cardsKind) {
@@ -676,13 +686,15 @@ export class HoldemView {
     const { sv } = this;
     const n = this.nodes;
     n.potPill.querySelector('b').textContent = this.fmt(sv.pot);
-    n.stackPill.querySelector('b').textContent = this.fmt(this.displayStack(sv.players[sv.seat]));
+    const me = sv.players[sv.seat];
+    // An empty seat has no stack yet; what the player brought is still theirs.
+    n.stackPill.querySelector('b').textContent = this.fmt(me.empty ? this.meta.bankroll ?? 0 : this.displayStack(me));
   }
 
   renderDock() {
     const { sv } = this;
     const n = this.nodes;
-    const hole = sv.you.hole;
+    const hole = sv.you?.hole ?? [];
     const mine = this.winners.cards.get(sv.seat);
     const sig = hole.map((c) => c.id).join(',');
     if (sig !== this.holeSig) {
@@ -713,9 +725,11 @@ export class HoldemView {
   renderHandName() {
     const { sv } = this;
     if (!sv || this.nodes.handName.classList.contains('is-error')) return;
-    const hole = sv.you.hole;
+    const hole = sv.you?.hole ?? [];
+    const me = sv.players[sv.seat];
     let text = '';
-    if (sv.players[sv.seat].folded) text = 'Folded';
+    if (me.empty || me.sittingOut) text = '';
+    else if (me.folded) text = 'Folded';
     else if (this.reveal && sv.result.hands?.[sv.seat]) text = sv.result.hands[sv.seat].name;
     else if (hole.length === 2 && this.boardCount >= 3) text = bestHand([...hole, ...sv.board.slice(0, this.boardCount)]).name;
     else if (hole.length === 2) text = describeHole(hole);
@@ -733,7 +747,10 @@ export class HoldemView {
     this.controlsOn = on;
     // Nothing to decide while you watch the hand play out: say why instead of showing stale buttons.
     const me0 = sv.players[sv.seat];
-    const status = me0.folded ? 'You folded' : me0.allIn ? 'You’re all-in' : '';
+    // Order matters: a seat with no hand may be flagged folded too.
+    const status = me0.empty ? 'You join from the next hand'
+      : me0.sittingOut ? 'Out of coins'
+      : me0.folded ? 'You folded' : me0.allIn ? 'You’re all-in' : '';
     n.status.textContent = status;
     n.status.hidden = !status;
     // A status line is text, not buttons waiting their turn: keep it legible.
@@ -831,22 +848,21 @@ export class HoldemView {
   // ---- result ----------------------------------------------------------------
 
   /** A slim bar in the dock where the controls were, so the felt stays uncovered. */
-  showResult({ net, handText, againLabel, onAgain, onLeave, againDisabled = false, extraLabel, onExtra }) {
+  showResult({ net, handText, againLabel, onAgain, onLeave }) {
     const n = this.nodes;
     const tone = net > 0 ? 'is-win' : net < 0 ? 'is-loss' : 'is-even';
     const sign = net > 0 ? '+' : net < 0 ? '−' : '';
-    const nextBtn = el('button.btn.btn--primary', { type: 'button', disabled: againDisabled, onclick: () => onAgain?.() }, againLabel);
-    const extraBtn = extraLabel ? el('button.btn', { type: 'button', onclick: () => onExtra?.() }, extraLabel) : null;
+    const nextBtn = el('button.btn.btn--primary', { type: 'button', onclick: () => onAgain?.() }, againLabel);
     const leaveBtn = el('button.btn', { type: 'button', onclick: () => onLeave?.() }, 'Leave');
     clear(n.result);
     n.result.append(
       el('span', { class: `he-result__net ${tone}` }, `${sign}${this.fmt(Math.abs(net))}`),
       el('span.he-result__hand', handText),
-      el('div.he-result__btns', nextBtn, extraBtn, leaveBtn),
+      el('div.he-result__btns', nextBtn, leaveBtn),
     );
     n.controls.hidden = true;
     n.result.hidden = false;
-    if (!againDisabled) nextBtn.focus({ preventScroll: true });
+    nextBtn.focus({ preventScroll: true });
   }
 
   destroy() {
