@@ -13,7 +13,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { makeRng } from '../src/core/rng.js';
-import { amountOf, C2S, MAX_MEMBERS, S2C, SEATS_BY_GAME, blackjackLimits, dealProblem, encode, fillsBots, minStackFor, potForStack, sanitiseSettings, seatsFor } from '../src/net/protocol.js';
+import { amountOf, C2S, MAX_MEMBERS, S2C, SEATS_BY_GAME, BANKER_GAMES, betLimits, clampBet, dealProblem, encode, fillsBots, minStackFor, potForStack, sanitiseSettings, seatsFor } from '../src/net/protocol.js';
 import { generateCode } from '../src/net/roomcode.js';
 import { gameAdapter } from './games.js';
 
@@ -36,7 +36,7 @@ const MAX_DEPARTED = 32;
 const LIMIT_LOG_INTERVAL_MS = 60_000;
 
 export class RoomHub {
-  /** @param {{advertisedHost?: string, port?: number, public?: boolean, maxRooms?: number, maxRoomsPerIp?: number, botStepMs?: number, dealGraceMs?: number, heldSeatTtlMs?: number, log?: (text: string) => void}} [options] */
+  /** @param {{advertisedHost?: string, port?: number, public?: boolean, maxRooms?: number, maxRoomsPerIp?: number, botStepMs?: number, revealMs?: number, dealGraceMs?: number, heldSeatTtlMs?: number, log?: (text: string) => void}} [options] */
   constructor(options = {}) {
     /** @type {Map<string, object>} */
     this.rooms = new Map();
@@ -49,6 +49,8 @@ export class RoomHub {
       makeSeed: () => randomBytes(8).toString('hex'), // tests pin this to get a repeatable deal
       ...options,
     };
+    // A hub that was told how fast to step (tests) uses that for reveals too, unless told otherwise.
+    this.revealOverride = options.revealMs ?? options.botStepMs;
     this.sweeper = setInterval(() => this.sweep(), 60_000);
     this.sweeper.unref?.();
   }
@@ -167,7 +169,9 @@ export class RoomHub {
       case C2S.BJ_HIT:
       case C2S.BJ_STAND:
       case C2S.BJ_OPEN:
-      case C2S.HOLDEM_ACT: return this.action(conn, message);
+      case C2S.HOLDEM_ACT:
+      case C2S.NIU_SHOW:
+      case C2S.GATE_ACT: return this.action(conn, message);
       case C2S.BJ_BET: return this.setBet(conn, message);
       case C2S.CHAT: return this.chat(conn, message);
       case C2S.RESUME: return this.resume(conn, message);
@@ -217,7 +221,7 @@ export class RoomHub {
       botTimer: null,
       lastActivity: Date.now(),
       chips: new Map(),
-      // Standing blackjack bets by member id; they outlive a hand and apply at the next deal.
+      // Standing blackjack and Niu Niu bets by member id; they outlive a hand and apply at the next deal.
       bets: new Map(),
       // Chips of players who left, by lower-cased name, so leaving and coming
       // back neither wipes a stack nor hands out a fresh one. A purse the running
@@ -397,6 +401,8 @@ export class RoomHub {
     room.lastResult = null;
     room.phase = 'lobby';
     room.dealKey = null;
+    // A bet from one game means nothing in the next.
+    room.bets.clear();
     this.broadcastRoom(room);
     return undefined;
   }
@@ -502,9 +508,9 @@ export class RoomHub {
     });
   }
 
-  /** Whether a bot plays this seat when no connected member does; Ban Luck always has a banker. */
+  /** Whether a bot plays this seat when no connected member does; a banker game always has a banker. */
   botFills(room, seat) {
-    return fillsBots(room.settings) || (room.settings.game === 'blackjack' && seat === 0);
+    return fillsBots(room.settings) || (BANKER_GAMES.includes(room.settings.game) && seat === 0);
   }
 
   // --- play ------------------------------------------------------------------
@@ -587,15 +593,15 @@ export class RoomHub {
     return players;
   }
 
-  /** A blackjack player's standing bet. It applies from the next deal, so it is accepted in any phase. */
+  /** A banker game player's standing bet. It applies from the next deal, so it is accepted in any phase. */
   setBet(conn, message) {
     const room = this.roomOf(conn);
-    if (room.settings.game !== 'blackjack') return this.fail(conn, 'this game has no bets');
+    if (!BANKER_GAMES.includes(room.settings.game)) return this.fail(conn, 'this game has no bets');
     const member = room.members.get(conn.data.member);
     if (!member || member.seat === null || member.seat < 1) return this.fail(conn, 'only a player seat can bet');
     const amount = Number(message.amount);
     if (!Number.isFinite(amount)) return this.fail(conn, 'that is not an amount');
-    const limits = blackjackLimits(room.settings);
+    const limits = betLimits(room.settings);
     const chips = room.chips.get(member.id) ?? room.settings.startingChips;
     const bet = Math.max(1, Math.min(Math.round(amount), limits.max, chips));
     room.bets.set(member.id, Math.max(bet, Math.min(limits.min, chips)));
@@ -647,7 +653,17 @@ export class RoomHub {
     if (dealKey !== room.dealKey) room.graceUntil = Date.now() + this.options.dealGraceMs;
     room.dealKey = dealKey;
     if (!room.adapter.isBotTurn(room.state)) return;
-    const delay = Math.max(this.options.botStepMs, (room.graceUntil ?? 0) - Date.now());
+    // A game may hold a card on the table longer than a bot takes to think.
+    const reveal = room.adapter.revealMs?.(room.state) ?? 0;
+    let step = this.options.botStepMs;
+    if (reveal > 0) {
+      // A deadline like the grace: a drop or resume reschedules, and must not restart the pause.
+      const revealKey = `${room.handNo}:${room.state.turnsTaken}:${room.state.phase}`;
+      if (revealKey !== room.revealKey) room.revealUntil = Date.now() + (this.revealOverride ?? reveal);
+      room.revealKey = revealKey;
+      step = room.revealUntil - Date.now();
+    }
+    const delay = Math.max(step, (room.graceUntil ?? 0) - Date.now(), 0);
     room.botTimer = setTimeout(() => {
       try {
         if (!this.rooms.has(room.code) || !room.state) return;
@@ -759,6 +775,8 @@ export class RoomHub {
 
     if ([...room.members.values()].every((m) => !m.connected)) {
       clearTimeout(room.botTimer);
+      // Nobody is watching, so a reveal in progress is held in full again on their return.
+      room.revealKey = null;
       room.emptySince = Date.now();
     }
     this.reassignHost(room);
@@ -916,9 +934,7 @@ export class RoomHub {
           isHost: id === room.hostId,
           chips: id ? room.chips.get(id) ?? room.settings.startingChips : null,
           // Seat 0 is the banker's box and has no bet; bots' bets are rolled by the engine.
-          bet: id && room.settings.game === 'blackjack' && seat >= 1
-            ? room.bets.get(id) ?? blackjackLimits(room.settings).min
-            : null,
+          bet: id && BANKER_GAMES.includes(room.settings.game) && seat >= 1 ? this.shownBet(room, id) : null,
           bot: !member,
           // Who plays this seat at the next deal, when it is not its member.
           filler: member?.connected ? null : this.botFills(room, seat) ? 'bot' : 'empty',
@@ -934,6 +950,15 @@ export class RoomHub {
           chips: room.chips.get(m.id) ?? room.settings.startingChips,
         })),
     };
+  }
+
+  /** Niu Niu shows the stake the deal will use: the pot or the purse may have moved since the bet. */
+  shownBet(room, id) {
+    const limits = betLimits(room.settings);
+    const bet = room.bets.get(id) ?? limits.min;
+    const chips = room.chips.get(id) ?? room.settings.startingChips;
+    // Ban Luck frames keep the stored bet.
+    return room.settings.game === 'niu' && chips >= 1 ? clampBet(limits, bet, chips) : bet;
   }
 
   broadcast(room, message) {

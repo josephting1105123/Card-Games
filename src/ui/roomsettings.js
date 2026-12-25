@@ -7,16 +7,18 @@
 
 import { SKILLS as BIG2_SKILLS } from '../games/big2/ai.js';
 import { SKILLS as DDZ_SKILLS } from '../games/doudizhu/ai.js';
+import { SKILLS as GATE_SKILLS } from '../games/dragongate/ai.js';
 import { SKILLS as HOLDEM_SKILLS } from '../games/holdem/ai.js';
 import { GAMES } from '../games/registry.js';
 import {
   SEATS_BY_GAME, SETTING_LIMITS, STACK_PRESETS, SUGGESTED_STACK,
-  blackjackLimits, defaultSettings, fillsBots, minStackFor, potForStack, BOTS_OPTIONAL,
+  BANKER_GAMES, betLimits, defaultSettings, fillsBots, minStackFor, potForStack, BOTS_OPTIONAL,
 } from '../net/protocol.js';
 import { clear, el } from './dom.js';
 
 export function skillsFor(game) {
   if (game === 'texas') return HOLDEM_SKILLS;
+  if (game === 'dragongate') return GATE_SKILLS;
   return game === 'big2' ? BIG2_SKILLS : DDZ_SKILLS;
 }
 
@@ -218,10 +220,11 @@ export function createSettingsPanel({
   function meaning(stack) {
     const pot = potForStack(value.game, stack);
     if (value.game === 'big2') return `Each card left in hand pays ${money(pot / 10)}`;
-    if (value.game === 'blackjack') {
-      const { min, max } = blackjackLimits({ pot });
+    if (BANKER_GAMES.includes(value.game)) {
+      const { min, max } = betLimits({ game: value.game, pot });
       return `Bets ${money(min)} to ${money(max)}`;
     }
+    if (value.game === 'dragongate') return `Ante ${money(pot)}`;
     if (value.game === 'texas') {
       const { small, big } = holdemBlinds(pot);
       return `Blinds ${money(small, true)}/${money(big, true)}`;
@@ -230,8 +233,9 @@ export function createSettingsPanel({
   }
 
   function skillShown() {
-    if (value.game === 'blackjack') return false;
-    if (value.game === 'texas' && !fillsBots(value)) return false;
+    // The banker games' bots have one fixed policy.
+    if (BANKER_GAMES.includes(value.game)) return false;
+    if ((value.game === 'texas' || value.game === 'dragongate') && !fillsBots(value)) return false;
     return !(state.mode === 'host' && state.notes?.noBotSeats);
   }
 

@@ -4,7 +4,7 @@
 
 # Card Games
 
-**Dou Di Zhu, Big Two, Blackjack and Texas Hold'em against bots, in the browser.**<br>
+**Dou Di Zhu, Big Two, Blackjack, Niu Niu, In Between and Texas Hold'em against bots, in the browser.**<br>
 Installs as an app, runs offline, and has no build step and no dependencies.
 
 [![Play it in your browser](https://img.shields.io/badge/%E2%96%B6_Play_now-in_your_browser-B91C1C?style=for-the-badge)](https://play.entropicsoftwarelabs.com/)
@@ -35,7 +35,8 @@ The whole app is ES modules served as-is. That's why it installs straight from G
 | **Big Two** 锄大地 | Single player, and rooms for three or four |
 | **Blackjack** (American and Malaysian Ban Luck) | Single player, and Ban Luck rooms for a banker and four |
 | **Texas Hold'em** | Single player against five bots, and rooms for two to six |
-| Niu Niu 牛牛 | Planned |
+| **Niu Niu** 牛牛 | Single player against four bots, playing or banking, and rooms for a banker and four |
+| **In Between** 射龙门 | Single player against four bots, and rooms for two to six |
 
 The Dou Di Zhu bots come in seven strengths, from Novice to Grandmaster, one per table. They see only what a player at that seat would see: a stronger bot judges better, it never gets more information. Each game keeps its own Elo rating. The win rates, the chip economy and the loss caps are measured and explained in the [design notes](docs/DESIGN.md).
 
@@ -59,7 +60,7 @@ node server/server.js
 
 It prints a `http://192.168.x.x:8787` address. Everyone opens that address, picks **Local multiplayer → Join room**, and types the code the host reads out. The room page shows the players on one side and the settings on the other. The host can change the game, the table, the bots and the starting coins there at any time except mid-hand, and everyone comes back to that page after each match. Anyone who joins takes a free seat.
 
-Bots fill the seats nobody takes. In Ban Luck and Texas Hold'em the host can leave those seats empty instead; Ban Luck still gets a house banker if nobody takes the box. Big Two seats four with 13 cards each, or three with either 17 each (the leftover card is discarded or goes to the 3♦ holder) or 13 each (one hand of 13 is set aside unseen).
+Bots fill the seats nobody takes. In Ban Luck, Niu Niu, In Between and Texas Hold'em the host can leave those seats empty instead; Ban Luck and Niu Niu still get a house banker if nobody takes the box. Big Two seats four with 13 cards each, or three with either 17 each (the leftover card is discarded or goes to the 3♦ holder) or 13 each (one hand of 13 is set aside unseen).
 
 The host is authoritative: it shuffles, runs the bots, validates every move against the same rules module the browser uses, and sends each seat only that seat's hand. If someone drops mid-hand, a bot takes the seat so the table doesn't stall.
 
@@ -96,6 +97,37 @@ The default ("classic") rule set, no house variations.
 - Combinations: single, pair, triple, or a five-card hand. Big Two has no four-card play of its own. Five-card hands rank straight < flush < full house < four of a kind (plus one kicker) < straight flush, regardless of the ranks involved, and ties within a type fall back to suit.
 - Turns go counter-clockwise from you: right, then across, then left. Three passes in a row clear the trick back to whoever is still standing, who leads next with anything they choose.
 - A hand ends the instant a seat empties. Every seat still holding cards pays the winner `cards left × rate`, where rate is the table's pot ÷ 10, flat, with no multiplier.
+
+</details>
+
+<details>
+<summary><b>Niu Niu</b> 牛牛</summary>
+
+One 52-card deck, shuffled for every hand. A banker and up to four players, five cards each. Each player bets against the banker.
+
+- An ace counts 1; 2 to 9 count their face; 10, J, Q and K count 10. Every 3 may count as 3 or 6, and every 6 as 6 or 3, and your hand always scores at its best.
+- A bull is any three cards adding to a multiple of ten. The other two, added, give your number by their last digit; a zero is Niu Niu.
+- Low to high, with what it pays: no bull 1×, Bull 1 to 9 1×, pair 2×, Niu Niu 3×, Dong Gu 牛冬菇 5×, Five Dukes 五公 7×.
+- A pair is a bull plus two cards of the same printed rank (a 3 and a 6 are not one). Dong Gu is a bull plus the ace of spades and a J, Q or K. Five Dukes is all five cards J, Q or K. A 10 counts for neither of the last two.
+- The winner is paid at the winner's multiple: a player wins their bet times their own, or loses it times the banker's.
+- Level hands: between two pairs the higher paired rank wins. After that the highest single card decides (K high, ace low), then its suit, `♠ > ♥ > ♣ > ♦`.
+- The players show first, in any order, and the banker last. In a room, bets run from the table's pot to five times that.
+
+</details>
+
+<details>
+<summary><b>In Between</b> 射龙门</summary>
+
+One 52-card deck shared through the round. An ace is low, a king is high, and suits never matter.
+
+- Everyone pays the ante into one pot. A seat that cannot pay it sits the round out.
+- The first seat is picked at random and play goes round in seat order, five laps to a round.
+- On your turn two gate cards are turned up. Pass for free, or bet that the third card falls strictly between them.
+- A pair, or two cards with no gap between them, cannot be bet on: the turn is skipped and no coins move.
+- Bet from the ante (or the whole pot, if that is smaller) up to the pot, and never more than half your stack.
+- Between the gate, you win your bet from the pot. Outside it, your bet goes into the pot. Matching either gate card is hitting the post 撞柱: twice your bet goes in.
+- The round ends when the pot is emptied, or after five laps, when the pot is split evenly between everyone who anted; leftover coins go one each from the first seat onward.
+- Used cards stay out. All 52 are shuffled again when fewer than three are left.
 
 </details>
 

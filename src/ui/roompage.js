@@ -5,8 +5,9 @@
  * rebuild would drop focus, scroll and whatever the host was typing.
  */
 
+import { chipDenominations as niuSteps } from '../games/niu/tables.js';
 import { gameById } from '../games/registry.js';
-import { SEATS_BY_GAME, blackjackLimits } from '../net/protocol.js';
+import { BANKER_GAMES, SEATS_BY_GAME, betLimits } from '../net/protocol.js';
 import { formatCode } from '../net/roomcode.js';
 import { createBetStepper } from './bjonline.js';
 import { createSettingsPanel, skillLabel } from './roomsettings.js';
@@ -102,7 +103,7 @@ export function createRoomPage({ online, inviteUrl, hostInfo, money, handlers })
   }
 
   function paintSeats(game, playing) {
-    const isBj = game === 'blackjack';
+    const banked = BANKER_GAMES.includes(game);
     const isHost = room.hostId === you;
     const mine = room.seats.find((s) => s.id === you);
     while (seatRows.length < room.seats.length) {
@@ -114,8 +115,8 @@ export function createRoomPage({ online, inviteUrl, hostInfo, money, handlers })
 
     room.seats.forEach((seat, index) => {
       const row = seatRows[index];
-      const banker = isBj && seat.seat === 0;
-      const label = isBj ? (seat.seat === 0 ? 'Banker' : `Seat ${seat.seat}`) : `Seat ${seat.seat + 1}`;
+      const banker = banked && seat.seat === 0;
+      const label = banked ? (seat.seat === 0 ? 'Banker' : `Seat ${seat.seat}`) : `Seat ${seat.seat + 1}`;
       const free = !seat.id;
       const away = !free && seat.connected === false;
       const name = free ? label : `${String(seat.name)}${away ? ' (away)' : ''}`;
@@ -124,11 +125,11 @@ export function createRoomPage({ online, inviteUrl, hostInfo, money, handlers })
         if (banker) parts.push('House bot');
         else if (seat.filler === 'empty') parts.push('Empty');
         // An older server sends no filler and seats a bot everywhere.
-        else parts.push(isBj || seat.filler === undefined ? 'Bot' : `Bot, ${skillLabel(game, room.settings.botSkill)}`);
+        else parts.push(banked || seat.filler === undefined ? 'Bot' : `Bot, ${skillLabel(game, room.settings.botSkill)}`);
       } else {
-        if (isBj) parts.push(label);
+        if (banked) parts.push(label);
         parts.push(money(seat.chips));
-        if (isBj && typeof seat.bet === 'number') parts.push(`Bet ${money(seat.bet)}`);
+        if (banked && typeof seat.bet === 'number') parts.push(`Bet ${money(seat.bet)}`);
         if (away) parts.push(seat.filler === 'empty' ? 'sitting out' : 'a bot is playing this seat');
       }
       setText(row.avatar, free ? (banker ? 'B' : label.replace('Seat ', '')) : [...String(seat.name)][0]?.toUpperCase() ?? '?');
@@ -163,14 +164,15 @@ export function createRoomPage({ online, inviteUrl, hostInfo, money, handlers })
 
   function paintBet(game, playing) {
     const mine = room.seats.find((s) => s.id === you);
-    const limits = game === 'blackjack' && mine && mine.seat >= 1 && !playing ? blackjackLimits(room.settings) : null;
-    const key = limits ? `${mine.seat}:${limits.min}:${limits.max}` : '';
+    const limits = BANKER_GAMES.includes(game) && mine && mine.seat >= 1 && !playing ? betLimits(room.settings) : null;
+    const key = limits ? `${game}:${mine.seat}:${limits.min}:${limits.max}` : '';
     const bet = typeof mine?.bet === 'number' ? mine.bet : limits?.min;
     if (key !== stepperKey) {
       stepperKey = key;
       clear(betBox);
       stepper = limits
-        ? createBetStepper({ min: limits.min, max: limits.max, value: bet, money: (v) => money(v), onChange: (v) => handlers.onBet(v) })
+        // Niu Niu's 5x range has only two rungs on the chip ladder, so it steps by the minimum.
+        ? createBetStepper({ min: limits.min, max: limits.max, value: bet, money: (v) => money(v), onChange: (v) => handlers.onBet(v), steps: game === 'niu' ? niuSteps(limits) : undefined })
         : null;
       if (stepper) betBox.append(stepper);
     } else {
@@ -234,7 +236,7 @@ export function createRoomPage({ online, inviteUrl, hostInfo, money, handlers })
     const empties = free.filter((s) => s.filler === 'empty').length;
     const bots = free.length - empties;
     // A seat count is only the truth when every seat will be played.
-    const counted = (game === 'big2' || game === 'doudizhu' || game === 'texas') && !empties;
+    const counted = ['big2', 'doudizhu', 'texas', 'dragongate'].includes(game) && !empties;
     setText(title, counted ? `${gameTitle(game)}, ${room.seats.length} players` : gameTitle(game));
     const fills = [];
     if (bots) fills.push(plural(bots, 'bot fills the empty seat', 'bots fill the empty seats'));

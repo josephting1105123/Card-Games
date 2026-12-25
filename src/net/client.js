@@ -113,6 +113,8 @@ export class LanClient {
   bjStand() { this.send({ t: C2S.BJ_STAND }); }
   bjOpen(seat) { this.send({ t: C2S.BJ_OPEN, seat }); }
   holdemAct(action) { this.send({ t: C2S.HOLDEM_ACT, action }); }
+  niuShow() { this.send({ t: C2S.NIU_SHOW }); }
+  gateAct(action) { this.send({ t: C2S.GATE_ACT, action }); }
 
   close() {
     this.handlers.clear();

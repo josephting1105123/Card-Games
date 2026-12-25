@@ -86,6 +86,8 @@ the same stack: 1,000. The stakes follow from the stack, so the host sets one nu
 | Dou Di Zhu | base stake, stack ÷ 50 | 20 |
 | Big Two | each card left, stack ÷ 100 | 10 |
 | Ban Luck | bets from stack ÷ 50 to ten times that | 20 to 200 |
+| Niu Niu | bets from stack ÷ 50 to five times that | 20 to 100 |
+| In Between | ante, stack ÷ 50 | 20 |
 | Texas Hold'em | big blind, stack ÷ 100; small blind half of it | 5/10 |
 
 They used to be stack ÷ 25 in Dou Di Zhu, and the same stack lasted very different

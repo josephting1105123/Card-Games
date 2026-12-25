@@ -13,11 +13,13 @@ import { DEFAULT_ROOM_CURRENCY, formatMoney } from '../core/currency.js';
 import { classify } from '../games/big2/rules.js';
 import { LanClient } from '../net/client.js';
 import { healthUrlFor, onlineSocketUrl } from '../net/config.js';
-import { SEATS_BY_GAME, S2C, defaultSettings } from '../net/protocol.js';
+import { SEATS_BY_GAME, S2C, betLimits, defaultSettings } from '../net/protocol.js';
 import { normaliseCode, parseCode, socketUrlFor } from '../net/roomcode.js';
 import { Big2View } from './big2.js';
 import { BjOnlineView } from './bjonline.js';
+import { DragonGateView } from './dragongate.js';
 import { HoldemView } from './holdem.js';
+import { NiuView, niuResultText } from './niu.js';
 import { createRoomPage } from './roompage.js';
 import { createSettingsPanel, holdemBlinds } from './roomsettings.js';
 import { TableView } from './tableview.js';
@@ -541,7 +543,7 @@ export class LanScreens {
     text = String(text ?? '');
     // The table screen has no .footnote, so a refused play was silent.
     if (this.table) {
-      if (this.tableGame === 'big2' || this.tableGame === 'blackjack' || this.tableGame === 'texas') {
+      if (['big2', 'blackjack', 'texas', 'niu', 'dragongate'].includes(this.tableGame)) {
         this.table.flashError(text);
         announce(text);
       } else this.setCaption(text);
@@ -673,11 +675,12 @@ export class LanScreens {
     if (this.table && (this.tableGame !== this.game || this.tableStale)) this.dropTable();
     const isBig2 = this.game === 'big2';
     const isBj = this.game === 'blackjack';
-    const isTexas = this.game === 'texas';
+    // These three are cleared by newHand() and then only ever told the view.
+    const isDealtClean = ['texas', 'niu', 'dragongate'].includes(this.game);
     // view.deal restarts at 0 every hand; the room's hand counter is what tells
-    // one hand from the next. Big Two's, Ban Luck's and Hold'em's views have no
-    // deal counter, so they key on the hand alone.
-    const key = isBig2 || isBj || isTexas ? `${message.hand ?? ''}` : `${message.hand ?? ''}:${message.view.deal}`;
+    // one hand from the next. Only Dou Di Zhu's view has a deal counter, so the
+    // other games key on the hand alone.
+    const key = isBig2 || isBj || isDealtClean ? `${message.hand ?? ''}` : `${message.hand ?? ''}:${message.view.deal}`;
     const firstOfDeal = key !== this.dealKey;
     this.dealKey = key;
     const resync = this.needSync;
@@ -685,8 +688,8 @@ export class LanScreens {
     if (firstOfDeal) this.clearResult();
     this.view = message.view;
     if (!this.table) this.renderTable();
-    if (isTexas) {
-      // A new hand wipes the last board and result bar; the chips the room holds
+    if (isDealtClean) {
+      // A new hand wipes the last cards and result bar; the chips the room holds
       // for this seat are its stack going in.
       if (firstOfDeal) {
         this.table.newHand();
@@ -751,7 +754,63 @@ export class LanScreens {
     if (game === 'big2') this.onBig2Result(message, hand);
     else if (game === 'blackjack') this.onBjResult(message, hand);
     else if (game === 'texas') this.onHoldemResult(message, hand);
+    else if (game === 'niu') this.onNiuResult(message, hand);
+    else if (game === 'dragongate') this.onGateResult(message, hand);
     else this.onDdzResult(message, hand);
+  }
+
+  /**
+   * The viewer's result row, or null when they had nothing in the hand. A seat
+   * a bot was dealt is only watched; a row a bot finished is theirs only when
+   * it was standing in for them.
+   */
+  ownRow(message) {
+    const row = message.rows?.find((r) => r.seat === this.view?.seat);
+    const name = this.room?.seats.find((s) => s.id === this.you)?.name;
+    const stoodIn = String(row?.name).toLowerCase() === `${name} (bot)`.toLowerCase();
+    return row && (!row.isBot || stoodIn) ? row : null;
+  }
+
+  onNiuResult(message, hand) {
+    if (this.tableGame !== 'niu') return;
+    const mine = this.ownRow(message);
+    if (!mine) {
+      this.backToRoom(hand);
+      return;
+    }
+    // The finished view always lands first.
+    if (this.view.phase !== 'settled') return;
+    let handText = mine.result === 'out' ? 'Sat this hand out' : niuResultText(this.view);
+    // The boxes show what the cards are worth; a short purse moves less.
+    if (mine.capped) handText = `${handText} · capped at the coins held`;
+    this.showDockResult(mine, hand, handText);
+  }
+
+  onGateResult(message, hand) {
+    if (this.tableGame !== 'dragongate') return;
+    const mine = this.ownRow(message);
+    if (!mine) {
+      this.backToRoom(hand);
+      return;
+    }
+    const view = this.view;
+    if (view.phase !== 'finished') return;
+    this.showDockResult(mine, hand, view.players[view.seat].sittingOut ? 'Sat this round out' : this.table.endText());
+  }
+
+  /** Niu Niu and In Between report in a bar in their own dock. */
+  showDockResult(row, hand, handText) {
+    const net = Number(row.delta);
+    this.table.setBankroll(Number(row.chips));
+    announce(net > 0 ? `You win ${this.money(net)}` : net < 0 ? `You lose ${this.money(-net)}` : 'You break even');
+    this.sheetHand = hand;
+    this.table.showResult({
+      net,
+      handText,
+      againLabel: 'Back to room',
+      onAgain: () => this.backToRoom(hand),
+      onLeave: () => this.leave(),
+    });
   }
 
   onHoldemResult(message, hand) {
@@ -1257,6 +1316,42 @@ export class LanScreens {
           onLeave: () => this.leave(),
         },
       });
+    } else if (this.game === 'niu') {
+      this.tableGame = 'niu';
+      this.table = new NiuView({
+        root: this.root,
+        meta: {
+          online: true,
+          tableName: `Room ${this.room?.code ?? ''}`,
+          limits: betLimits(settings),
+          currency: settings.currency,
+          bankroll: mine?.chips ?? settings.startingChips,
+          animations: true,
+          playerName: mine?.name,
+        },
+        handlers: {
+          onShow: guarded(() => this.client.niuShow()),
+          onLeave: () => this.leave(),
+        },
+      });
+    } else if (this.game === 'dragongate') {
+      this.tableGame = 'dragongate';
+      this.table = new DragonGateView({
+        root: this.root,
+        meta: {
+          online: true,
+          tableName: `Room ${this.room?.code ?? ''}`,
+          ante: formatMoney(settings.pot, settings.currency, true),
+          currency: settings.currency,
+          bankroll: mine?.chips ?? settings.startingChips,
+          animations: true,
+          playerName: mine?.name,
+        },
+        handlers: {
+          onAction: guarded((action) => this.client.gateAct(action)),
+          onLeave: () => this.leave(),
+        },
+      });
     } else {
       this.tableGame = 'doudizhu';
       this.table = new TableView({
@@ -1286,7 +1381,8 @@ export class LanScreens {
         },
       });
     }
-    if (this.view) this.table.update(this.view);
+    // Niu Niu and In Between want newHand() before a hand's first update, so onView paints them.
+    if (this.view && this.tableGame !== 'niu' && this.tableGame !== 'dragongate') this.table.update(this.view);
     // The Ban Luck table has no hand fan to re-fit.
     this.onResize = () => { if (this.view) this.table?.renderHand?.(); };
     globalThis.addEventListener('resize', this.onResize);

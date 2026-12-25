@@ -13,7 +13,7 @@
  * stamp by hand.
  */
 
-const CACHE = 'card-games-e38a512c8ac4';
+const CACHE = 'card-games-b0a5a5248ec6';
 
 const PRECACHE = [
   './',
@@ -25,6 +25,8 @@ const PRECACHE = [
   './styles/blackjack.css',
   './styles/big2.css',
   './styles/holdem.css',
+  './styles/niu.css',
+  './styles/dragongate.css',
   './styles/turncue.css',
   './src/main.js',
   './src/core/cards.js',
@@ -50,11 +52,17 @@ const PRECACHE = [
   './src/games/doudizhu/match.js',
   './src/games/doudizhu/moves.js',
   './src/games/doudizhu/rules.js',
+  './src/games/dragongate/ai.js',
+  './src/games/dragongate/engine.js',
+  './src/games/dragongate/tables.js',
   './src/games/holdem/ai.js',
   './src/games/holdem/engine.js',
   './src/games/holdem/match.js',
   './src/games/holdem/rules.js',
   './src/games/holdem/tables.js',
+  './src/games/niu/engine.js',
+  './src/games/niu/rules.js',
+  './src/games/niu/tables.js',
   './src/net/client.js',
   './src/net/config.js',
   './src/net/protocol.js',
@@ -64,10 +72,12 @@ const PRECACHE = [
   './src/ui/blackjack.js',
   './src/ui/cardart.js',
   './src/ui/dom.js',
+  './src/ui/dragongate.js',
   './src/ui/fullscreen.js',
   './src/ui/handdrag.js',
   './src/ui/holdem.js',
   './src/ui/lan.js',
+  './src/ui/niu.js',
   './src/ui/roompage.js',
   './src/ui/roomsettings.js',
   './src/ui/screens.js',

@@ -1,0 +1,120 @@
+/* ==========================================================================
+   niu.css — the Niu Niu table. The HUD, felt and seat boxes are Ban Luck's
+   (blackjack.css); this sheet holds the card sizes, the shown-hand layout and
+   the one-row dock: your five cards, the readout, the buttons.
+   ========================================================================== */
+
+.nn-table {
+  --nn-box-card: 9vh;
+  --nn-dock-card: 14vh;
+}
+
+/* Your box is the same size as the others: your big cards are in the dock. */
+.nn-table .bj-box--you { --you-card-w: var(--nn-box-card); }
+.nn-table .bj-box__cards { min-height: calc(var(--nn-box-card) * 1.4); }
+.nn-table .bj-box__cards .card { --card-w: var(--nn-box-card); margin-left: calc(var(--card-w) * -0.45); }
+.nn-table .bj-box__cards .card:first-child { margin-left: 0; }
+/* The break between the bull and the two cards that give the number. */
+.nn-table .bj-box__cards .card.nn-gap { margin-left: calc(var(--card-w) * 0.14); }
+.nn-table .nn-banker { min-width: calc(var(--nn-box-card) * 4.4); }
+.nn-table .bj-box__total,
+.nn-table .bj-box__result { white-space: nowrap; line-height: 1.25; min-height: 1.25em; }
+.nn-table .bj-box__result { font-family: var(--font-display); font-weight: 700; }
+/* A long name gives way, not the bet beside it. */
+.nn-table .bj-box__bet { flex: none; white-space: nowrap; }
+
+/* --- the dock -------------------------------------------------------------- */
+
+/* The top padding is the room a lifted card rises into. */
+.nn-dock {
+  position: relative; z-index: 1; flex: 0 0 auto;
+  display: flex; align-items: flex-end; gap: clamp(10px, 1.8vw, 22px);
+  padding: calc(var(--nn-dock-card) * 0.24) clamp(10px, 2vw, 22px) clamp(5px, 1.2vh, 12px);
+  background: var(--controls-bg); border-radius: var(--r-ui) var(--r-ui) 0 0;
+  box-shadow: inset 0 1px 0 var(--hairline), var(--shadow-paper);
+}
+
+/* Held at five cards wide with or without a hand, so the row never shifts. */
+.nn-hand { flex: none; display: flex; min-width: calc(var(--nn-dock-card) * 3.72); }
+.nn-hand .card,
+.nn-slot { flex: none; margin-left: calc(var(--nn-dock-card) * -0.32); }
+.nn-hand .card:first-child,
+.nn-slot:first-child { margin-left: 0; }
+.nn-hand .card {
+  /* Positioned so each card paints over the one before it, lifted or not: a
+     transform alone would put a lifted card over its right-hand neighbour's rank. */
+  position: relative;
+  --card-w: var(--nn-dock-card);
+  touch-action: manipulation; user-select: none; -webkit-user-select: none;
+  transition: transform var(--dur-fast) var(--ease-std);
+}
+.nn-hand.is-live .card { cursor: pointer; }
+.nn-hand .card.is-lifted {
+  transform: translateY(calc(var(--card-w) * -0.22));
+  box-shadow: 0 0 0 2px var(--red), var(--shadow-paper);
+}
+.nn-hand .card:focus-visible { outline: var(--focus-outline); outline-offset: 2px; }
+.nn-slot {
+  width: var(--nn-dock-card); height: calc(var(--nn-dock-card) * 1.4);
+  border: 1px dashed var(--hairline-strong); border-radius: var(--card-radius);
+}
+
+.nn-mid { flex: 1 1 0; min-width: 0; align-self: center; display: flex; flex-direction: column; gap: 2px; }
+.nn-net {
+  font-family: var(--font-display); font-weight: 800; font-size: clamp(20px, 5.4vh, 34px); line-height: 1.1;
+  font-variant-numeric: lining-nums tabular-nums; white-space: nowrap;
+}
+.nn-net.is-win { color: var(--ok); }
+.nn-net.is-loss { color: var(--danger); }
+.nn-net.is-even { color: var(--text-tertiary); }
+.nn-mid .nn-readout {
+  text-align: left; line-height: 1.3; font-family: var(--font-display); font-weight: 700;
+  font-size: clamp(12px, 3.1vh, 17px);
+}
+
+.nn-side { flex: none; align-self: center; display: flex; align-items: center; gap: clamp(8px, 1.4vw, 14px); }
+.nn-play,
+.nn-again { display: flex; align-items: center; gap: clamp(8px, 1.4vw, 14px); }
+.nn-bet { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
+/* Both outrank the display rules above, which would otherwise beat [hidden]. */
+.nn-dock [hidden] { display: none; }
+.nn-dock .btn {
+  min-height: 40px; padding: 4px 14px; line-height: 1.15; white-space: nowrap;
+  font-size: clamp(13px, 1.8vw, 16px); touch-action: manipulation;
+}
+.nn-bet .bj-bet-row { margin: 0; gap: 8px; }
+.nn-dock .bj-bet-step__btn { min-width: 40px; padding: 0; }
+.nn-dock .btn.nn-bank { display: flex; flex-direction: column; align-items: center; justify-content: center; }
+.nn-bank small { font-size: 11px; font-weight: 400; line-height: 1.1; }
+/* Switched on reads as chosen, not as a second Deal button. */
+.nn-dock .btn.nn-bank[aria-pressed="true"] { background: var(--red-tint); color: var(--red-deep); box-shadow: inset 0 0 0 3px var(--red); }
+
+/* --- deal and flip: transform and opacity only ----------------------------- */
+
+/* backwards, not both: a finished deal must not pin the transform a lift uses. */
+.nn-deal { animation: nn-deal var(--dur-fast) var(--ease-std) backwards; animation-delay: var(--nn-d, 0ms); }
+@keyframes nn-deal {
+  from { opacity: 0; transform: translateY(-18px) scale(0.86); }
+  to { opacity: 1; transform: none; }
+}
+/* A turn in two halves: the backs close to edge-on, then the faces open. */
+.nn-flip-out { animation: nn-flip-out var(--dur-fast) var(--ease-std) forwards; }
+.nn-flip-in { animation: nn-flip-in var(--dur-med) var(--ease-std) backwards; }
+@keyframes nn-flip-out { to { transform: scaleX(0); } }
+@keyframes nn-flip-in { from { transform: scaleX(0); } }
+
+.nn-table.is-still .nn-hand .card { transition: none; }
+
+/* --- a phone in landscape -------------------------------------------------- */
+
+@media (orientation: landscape) and (max-height: 460px) {
+  .nn-table { --nn-box-card: 8.5vh; --nn-dock-card: 17vh; }
+  /* There is height to spare here, and your lifted box needs clear air above it. */
+  .nn-table .bj-mtable { gap: clamp(6px, 3vh, 14px); }
+  /* The label says nothing the − and + do not, and the row has no width to spare. */
+  .nn-bet .bj-bet-row__label { display: none; }
+  .nn-dock .btn { padding: 2px 12px; font-size: 13px; }
+  .nn-dock .bj-bet-step__btn { padding: 0; font-size: 18px; }
+  .nn-bank small { font-size: 10px; }
+  .nn-mid .nn-readout { font-size: 12px; }
+}

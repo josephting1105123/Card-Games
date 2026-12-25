@@ -67,9 +67,10 @@ function createBox({ button = false } = {}) {
  * Shared by the result card and the room lobby. The amount shown is the
  * caller's `value` until the player steps it, so a figure the server clamped
  * between steps is not rewritten on sight.
+ *
+ * `steps` replaces the chip ladder for a game whose range is too narrow for it.
  */
-export function createBetStepper({ min, max, value, money, onChange }) {
-  const steps = chipDenominations({ min, max });
+export function createBetStepper({ min, max, value, money, onChange, steps = chipDenominations({ min, max }) }) {
   let current = Math.min(max, Math.max(min, Number(value) || min));
   const valueEl = el('b.bj-bet-step__value', '');
   const move = (dir) => {

@@ -22,8 +22,11 @@ import { createShoe, malaysianTotal } from '../src/games/blackjack/cards.js';
 import * as holdemEngine from '../src/games/holdem/engine.js';
 import { botTurn as holdemBotTurn } from '../src/games/holdem/match.js';
 import { skillByName as holdemSkillByName } from '../src/games/holdem/ai.js';
+import * as niuEngine from '../src/games/niu/engine.js';
+import * as dragonEngine from '../src/games/dragongate/engine.js';
+import { botTurn as gateBotTurn, skillByName as gateSkillByName } from '../src/games/dragongate/ai.js';
 import { makeRng } from '../src/core/rng.js';
-import { C2S, S2C, blackjackLimits } from '../src/net/protocol.js';
+import { C2S, S2C, betLimits, blackjackLimits, clampBet } from '../src/net/protocol.js';
 
 const doudizhu = {
   id: 'doudizhu',
@@ -236,6 +239,113 @@ const bigTwo = {
 };
 
 /**
+ * The money of a banker game. The engine's payouts are what each seat wins from
+ * the banker (negative: pays it). A losing seat pays at most the chips it has;
+ * the banker collects that, and winners are paid out of the banker's chips plus
+ * the collection. If the banker cannot cover everyone, winners are cut back pro
+ * rata. Whatever is not paid out stays with the banker, so the deltas always sum
+ * to zero.
+ *
+ * `seats` are the engine's player seats (room seats 1-4); `extra` adds a game's
+ * own fields to a row, given the engine seat or null for one that sat out.
+ */
+function settleBanked(room, { game, seats, bankerSeat = null, extra = () => ({}) }) {
+  const { state } = room;
+  const chipsOf = (player) => room.chips.get(player.id) ?? room.settings.startingChips;
+  const banker = state.players[0];
+  const rows = [];
+  let collected = 0;
+  const winners = [];
+  seats.forEach((p, i) => {
+    if (!p) return;
+    const player = state.players[i + 1];
+    const chips = chipsOf(player);
+    const row = {
+      seat: i + 1,
+      name: player.name,
+      isBot: !!player.isBot,
+      isBanker: false,
+      delta: 0,
+      chips,
+      capped: false,
+      won: false,
+      result: p.result,
+      ...extra(p),
+    };
+    if (p.payout < 0) {
+      const paid = Math.min(-p.payout, chips);
+      row.capped = paid < -p.payout;
+      row.delta = -paid;
+      collected += paid;
+    } else if (p.payout > 0) {
+      winners.push({ row, owed: p.payout });
+    }
+    rows.push({ row, player });
+  });
+
+  const bankerChips = chipsOf(banker);
+  const available = bankerChips + collected;
+  const owedTotal = winners.reduce((sum, w) => sum + w.owed, 0);
+  let paidOut = 0;
+  let bankerCapped = false;
+  winners.forEach((w, index) => {
+    let share = w.owed;
+    if (owedTotal > available) {
+      const rest = available - paidOut;
+      // The last winner takes the remainder; it never exceeds what the engine owes it.
+      share = index === winners.length - 1 ? Math.min(w.owed, rest) : Math.floor((available * w.owed) / owedTotal);
+      w.row.capped = share < w.owed;
+      bankerCapped ||= w.row.capped;
+    }
+    w.row.delta = share;
+    paidOut += share;
+  });
+
+  const bankerRow = {
+    seat: 0,
+    name: banker.name,
+    isBot: !!banker.isBot,
+    isBanker: true,
+    delta: collected - paidOut,
+    chips: bankerChips,
+    capped: bankerCapped,
+    won: false,
+    result: null,
+    ...extra(bankerSeat),
+  };
+  // A player with no chips sat the hand out, but still needs a row: without one their
+  // client never shows a result, and if they are the host nobody can deal again.
+  seats.forEach((p, i) => {
+    const player = state.players[i + 1];
+    if (p || player.empty) return;
+    rows.push({
+      row: {
+        seat: i + 1,
+        name: player.name,
+        isBot: !!player.isBot,
+        isBanker: false,
+        delta: 0,
+        chips: chipsOf(player),
+        capped: false,
+        won: false,
+        result: 'out',
+        ...extra(null),
+      },
+      player,
+    });
+  });
+  rows.sort((a, b) => a.row.seat - b.row.seat);
+  const all = [{ row: bankerRow, player: banker }, ...rows];
+  const changes = [];
+  for (const { row, player } of all) {
+    row.chips += row.delta;
+    row.won = row.delta > 0;
+    changes.push([player.id, row.chips]);
+  }
+  return { frame: { t: S2C.RESULT, game, rows: all.map((entry) => entry.row) }, changes };
+}
+
+/**
  * Malaysian Blackjack. Room seat 0 is the banker's box (a person banks if one is
  * seated there, a bot otherwise); room seats 1-4 are the engine's four player
  * seats, so engine seat i is room seat i + 1.
@@ -244,7 +354,6 @@ const bigTwo = {
  * the state wraps the engine's round. The wrapper's isBot says who acts; the
  * engine's own isHuman is only set false just before it plays a bot's turn.
  */
-const clampInt = (value, low, high) => Math.max(low, Math.min(high, Math.round(value)));
 
 const bjPhase = (state) => state.round.phase;
 
@@ -275,7 +384,7 @@ const blackjack = {
         seats.push(null); // out of chips: sits the hand out
       } else {
         // A short purse lowers the floor too: a bet stored while chips were short must not play on below the minimum.
-        const bet = clampInt(player.bet ?? limits.min, Math.min(limits.min, player.chips), Math.min(limits.max, player.chips));
+        const bet = clampBet(limits, player.bet, player.chips);
         seats.push({ isHuman: true, name: player.name, bet });
       }
     }
@@ -406,105 +515,7 @@ const blackjack = {
       you,
     };
   },
-  /**
-   * The engine's payouts are what each seat wins from the banker (negative: pays
-   * it). A losing seat pays at most the chips it has; the banker collects that,
-   * and winners are paid out of the banker's chips plus the collection. If the
-   * banker cannot cover everyone, winners are cut back pro rata. Whatever is not
-   * paid out stays with the banker, so the deltas always sum to zero.
-   */
-  settle(room) {
-    const { state } = room;
-    const chipsOf = (player) => room.chips.get(player.id) ?? room.settings.startingChips;
-    const banker = state.players[0];
-    const rows = [];
-    let collected = 0;
-    const winners = [];
-    state.round.players.forEach((p, i) => {
-      if (!p) return;
-      const player = state.players[i + 1];
-      const chips = chipsOf(player);
-      const row = {
-        seat: i + 1,
-        name: player.name,
-        isBot: !!player.isBot,
-        isBanker: false,
-        delta: 0,
-        chips,
-        capped: false,
-        won: false,
-        result: p.result,
-      };
-      if (p.payout < 0) {
-        const paid = Math.min(-p.payout, chips);
-        row.capped = paid < -p.payout;
-        row.delta = -paid;
-        collected += paid;
-      } else if (p.payout > 0) {
-        winners.push({ row, owed: p.payout });
-      }
-      rows.push({ row, player });
-    });
-
-    const bankerChips = chipsOf(banker);
-    const available = bankerChips + collected;
-    const owedTotal = winners.reduce((sum, w) => sum + w.owed, 0);
-    let paidOut = 0;
-    let bankerCapped = false;
-    winners.forEach((w, index) => {
-      let share = w.owed;
-      if (owedTotal > available) {
-        const rest = available - paidOut;
-        // The last winner takes the remainder; it never exceeds what the engine owes it.
-        share = index === winners.length - 1 ? Math.min(w.owed, rest) : Math.floor((available * w.owed) / owedTotal);
-        w.row.capped = share < w.owed;
-        bankerCapped ||= w.row.capped;
-      }
-      w.row.delta = share;
-      paidOut += share;
-    });
-
-    const bankerRow = {
-      seat: 0,
-      name: banker.name,
-      isBot: !!banker.isBot,
-      isBanker: true,
-      delta: collected - paidOut,
-      chips: bankerChips,
-      capped: bankerCapped,
-      won: false,
-      result: null,
-    };
-    // A player with no chips sat the hand out, but still needs a row: without one their
-    // client never shows a result, and if they are the host nobody can deal again.
-    state.round.players.forEach((p, i) => {
-      const player = state.players[i + 1];
-      if (p || player.empty) return;
-      rows.push({
-        row: {
-          seat: i + 1,
-          name: player.name,
-          isBot: !!player.isBot,
-          isBanker: false,
-          delta: 0,
-          chips: chipsOf(player),
-          capped: false,
-          won: false,
-          result: 'out',
-        },
-        player,
-      });
-    });
-    rows.sort((a, b) => a.row.seat - b.row.seat);
-    const all = [{ row: bankerRow, player: banker }, ...rows];
-    const changes = [];
-    for (const { row, player } of all) {
-      row.chips += row.delta;
-      row.won = row.delta > 0;
-      changes.push([player.id, row.chips]);
-    }
-    return { frame: { t: S2C.RESULT, game: 'blackjack', rows: all.map((entry) => entry.row) }, changes };
-  },
+  settle: (room) => settleBanked(room, { game: 'blackjack', seats: room.state.round.players }),
 };
 
 /**
@@ -598,7 +609,160 @@ const holdem = {
   },
 };
 
-export const GAMES = { doudizhu, big2: bigTwo, blackjack, texas: holdem };
+/**
+ * Niu Niu 牛牛. Seats and bets work as in Ban Luck: room seat 0 banks and engine
+ * player i is room seat i + 1. There is no turn order among the players, so
+ * "on turn" is whichever unshown seat a bot can still show.
+ */
+const niuUnshown = (state) => state.round.players
+  .map((p, i) => (p && !p.shown ? i + 1 : -1))
+  .filter((seat) => seat >= 0);
+
+const niu = {
+  id: 'niu',
+  seats: 5,
+  skillByName: () => null,
+  rebuyBots: true,
+  createGame({ seed, players, settings }) {
+    const limits = betLimits(settings);
+    const seats = [];
+    for (let i = 0; i < 4; i++) {
+      const player = players[i + 1];
+      if (player.empty) {
+        seats.push(null);
+      } else if (player.isBot) {
+        seats.push({ isHuman: false, name: player.name });
+      } else if ((player.chips ?? 0) < 1) {
+        seats.push(null);
+      } else {
+        const bet = clampBet(limits, player.bet, player.chips);
+        seats.push({ isHuman: true, name: player.name, bet });
+      }
+    }
+    const round = niuEngine.startRound({ seed: `${seed}:deal`, limits, seats, bankerIsHuman: !players[0].isBot });
+    return {
+      game: 'niu',
+      round,
+      players: players.map((p) => ({ id: p.id, name: p.name, isBot: p.isBot, dealtHuman: !p.isBot, empty: !!p.empty })),
+    };
+  },
+  seatOnTurn(state) {
+    if (state.round.phase === 'banker') return 0;
+    if (state.round.phase !== 'players') return -1;
+    const unshown = niuUnshown(state);
+    return unshown.find((seat) => state.players[seat].isBot) ?? unshown[0];
+  },
+  isBotTurn(state) {
+    if (state.round.phase === 'players') return niuUnshown(state).some((seat) => state.players[seat].isBot);
+    return state.round.phase === 'banker' && !!state.players[0].isBot;
+  },
+  isFinished: (state) => state.round.phase === 'settled',
+  botTurn(state) {
+    const seat = niuEngine.botStep(state.round, (s) => !!state.players[s].isBot, !!state.players[0].isBot);
+    // 0 is the banker, so only null means nothing was due.
+    return seat === null ? null : { seat, kind: 'show' };
+  },
+  isBot: (player) => !!player.isBot,
+  toBot: (player, skill, name) => blackjack.toBot(player, skill, name),
+  toHuman: (player, id, name) => blackjack.toHuman(player, id, name),
+  actions: {
+    [C2S.NIU_SHOW]: (state, seat) => (
+      seat === 0 ? niuEngine.showBanker(state.round) : niuEngine.showSeat(state.round, seat - 1)
+    ),
+  },
+  snapshot: () => null,
+  describeAction: () => [],
+  seatView(state, viewerSeat) {
+    // A member who resumed into a seat dealt to a bot sees it as an outsider would (-1).
+    const watching = !!state.players[viewerSeat]?.isBot;
+    const view = niuEngine.seatView(state.round, watching ? -1 : viewerSeat);
+    // The wrapper knows who is who now; the engine still has the names at the deal.
+    const named = (p, seat) => p && { ...p, name: state.players[seat].name, isBot: !!state.players[seat].isBot };
+    return {
+      ...view,
+      game: 'niu',
+      seat: viewerSeat,
+      banker: named(view.banker, 0),
+      players: view.players.map((p, i) => named(p, i + 1)),
+    };
+  },
+  settle: (room) => settleBanked(room, {
+    game: 'niu',
+    seats: room.state.round.players,
+    bankerSeat: room.state.round.banker,
+    extra: (p) => ({ label: p?.hand?.label ?? null, multiple: p?.hand?.multiple ?? null }),
+  }),
+};
+
+/**
+ * In Between 射龙门. The room's pot setting is the ante; the engine keeps the
+ * stacks, as in Hold'em. A skipped gate and a revealed card are left on the table
+ * for a moment, then advanced by the room's bot timer whoever's turn it was.
+ */
+const dragongate = {
+  id: 'dragongate',
+  seats: 6,
+  skillByName: gateSkillByName,
+  rebuyBots: true,
+  createGame({ seed, players, settings }) {
+    const state = dragonEngine.createRound({
+      seed,
+      ante: settings.pot,
+      players: players.map((p) => ({ name: p.name, isHuman: !p.isBot, isBot: !!p.isBot, skill: p.skill, stack: p.chips })),
+    });
+    players.forEach((p, seat) => {
+      state.players[seat].id = p.id;
+      state.players[seat].dealtHuman = !p.isBot;
+      if (p.empty) state.players[seat].empty = true;
+    });
+    return state;
+  },
+  seatOnTurn: (state) => state.turn,
+  isBotTurn(state) {
+    if (state.phase === dragonEngine.Phase.FINISHED) return false;
+    return state.phase !== dragonEngine.Phase.GATE || !state.players[state.turn].isHuman;
+  },
+  isFinished: (state) => state.phase === dragonEngine.Phase.FINISHED,
+  botTurn: (state, rng) => gateBotTurn(state, rng),
+  // The card lands 500 ms after the bet and is then held 1.6 s.
+  revealMs(state) {
+    if (state.phase === dragonEngine.Phase.SHOWN) return 2_100;
+    return state.phase === dragonEngine.Phase.SKIP ? 1_600 : 0;
+  },
+  seatView(state, seat) {
+    const view = dragonEngine.seatView(state, seat);
+    if (!state.players[seat].isHuman) view.legal = null;
+    return view;
+  },
+  isBot: (player) => !player.isHuman,
+  toBot: (player, skill, name) => holdem.toBot(player, skill, name),
+  toHuman: (player, id, name) => holdem.toHuman(player, id, name),
+  actions: {
+    // Passed through unconverted: the engine takes whole numbers only.
+    [C2S.GATE_ACT]: (state, seat, message) => dragonEngine.act(state, seat, message.action),
+  },
+  snapshot: () => null,
+  describeAction: () => [],
+  settle(room) {
+    const { state } = room;
+    const { result } = state;
+    const seated = state.players.map((p, seat) => ({ p, seat })).filter(({ p }) => !p.empty);
+    const rows = seated.map(({ p, seat }) => ({
+      seat,
+      name: p.name,
+      isBot: !p.isHuman,
+      delta: result.net[seat],
+      chips: p.stack,
+      won: result.net[seat] > 0,
+    }));
+    return {
+      frame: { t: S2C.RESULT, game: 'dragongate', rows, reason: result.reason },
+      changes: seated.map(({ p }) => [p.id, p.stack]),
+    };
+  },
+};
+
+export const GAMES = { doudizhu, big2: bigTwo, blackjack, texas: holdem, niu, dragongate };
 
 /** An unknown id falls back to Dou Di Zhu, matching sanitiseSettings. */
 export function gameAdapter(id) {

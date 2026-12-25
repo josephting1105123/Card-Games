@@ -10,6 +10,8 @@ import { lobbyById } from './core/economy.js';
 import { loadProfile, reconcileRescue, saveProfile } from './core/profile.js';
 import { tableById as blackjackTableById } from './games/blackjack/tables.js';
 import { tableById as holdemTableById } from './games/holdem/tables.js';
+import { tableById as niuTableById } from './games/niu/tables.js';
+import { tableById as gateTableById } from './games/dragongate/tables.js';
 import { clear, el } from './ui/dom.js';
 import { renderLobby, renderMenu, renderMode } from './ui/screens.js';
 
@@ -95,6 +97,18 @@ const app = {
           const table = holdemTableById(this.params.lobbyId);
           if (!table) return this.replace('lobby', { gameId });
           mountTable(this, './ui/holdem.js', (mod) => new mod.HoldemGame(this, { table }));
+          break;
+        }
+        if (gameId === 'niu') {
+          const table = niuTableById(this.params.lobbyId);
+          if (!table || (table.rescue && !this.profile.rescueMode)) return this.replace('lobby', { gameId });
+          mountTable(this, './ui/niu.js', (mod) => new mod.NiuGame(this, { table }));
+          break;
+        }
+        if (gameId === 'dragongate') {
+          const table = gateTableById(this.params.lobbyId);
+          if (!table) return this.replace('lobby', { gameId });
+          mountTable(this, './ui/dragongate.js', (mod) => new mod.DragonGateGame(this, { table }));
           break;
         }
         const lobby = lobbyById(this.params.lobbyId);

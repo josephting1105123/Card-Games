@@ -33,6 +33,8 @@ export const C2S = {
   BJ_STAND: 'bj_stand',
   BJ_OPEN: 'bj_open',       // the banker opens a player's hand ({seat}: room seat 1-4)
   HOLDEM_ACT: 'holdem_act', // a Hold'em move ({action: {type, amount?}})
+  NIU_SHOW: 'niu_show',     // show your Niu Niu hand (the banker's too, once every player has)
+  GATE_ACT: 'gate_act',     // an In Between turn ({action: {type: 'bet'|'pass', amount?}})
 };
 
 export const S2C = {
@@ -46,7 +48,7 @@ export const S2C = {
 };
 
 /** Seats at the table, per game. The host can switch a room's game between hands (SET_GAME). */
-export const SEATS_BY_GAME = { doudizhu: 3, big2: 4, blackjack: 5, texas: 6 };
+export const SEATS_BY_GAME = { doudizhu: 3, big2: 4, blackjack: 5, texas: 6, niu: 5, dragongate: 6 };
 
 /**
  * Seated players plus spectators in one room. Spectators cost the server a socket
@@ -76,7 +78,7 @@ export function minStackFor(game) {
 }
 
 /** How many of a game's pots make a stack, for a room that names a pot and no stack. */
-const STACK_PER_POT = { doudizhu: 50, big2: 10, blackjack: 50, texas: 100 };
+const STACK_PER_POT = { doudizhu: 50, big2: 10, blackjack: 50, texas: 100, niu: 50, dragongate: 50 };
 
 /**
  * The pot a room should play for with this stack. Big Two stakes move in tens and
@@ -97,7 +99,7 @@ export function seatsFor(settings) {
 }
 
 /** Games a host may run without bots in the empty seats. */
-export const BOTS_OPTIONAL = ['blackjack', 'texas'];
+export const BOTS_OPTIONAL = ['blackjack', 'texas', 'niu', 'dragongate'];
 
 export function fillsBots(settings) {
   return !BOTS_OPTIONAL.includes(settings.game) || settings.fillBots !== false;
@@ -120,12 +122,41 @@ export function dealProblem(settings, seats) {
     const funded = seats.filter((seat) => (seated(seat) ? seat.chips > 0 : bots)).length;
     if (funded < 2) return 'Hold’em needs two players with coins';
   }
+  // Checked with bots on too: four broke players would leave the engine an empty table.
+  if (settings.game === 'niu') {
+    const bots = fillsBots(settings);
+    if (!seats.slice(1, 5).some((seat) => (seated(seat) ? seat.chips >= 1 : bots))) {
+      return 'Niu Niu needs someone in a player seat';
+    }
+  }
+  if (settings.game === 'dragongate') {
+    const bots = fillsBots(settings);
+    // A bot is dealt in with a full starting stack; an empty chair has nothing.
+    const stack = (seat) => (seated(seat) ? seat.chips : bots ? settings.startingChips : 0);
+    if (seats.filter((seat) => stack(seat) >= settings.pot).length < 2) return 'In Between needs two players with coins';
+  }
   return null;
 }
 
 /** A blackjack room's bet range: the pot is the table minimum, the ceiling ten of them. */
 export function blackjackLimits(settings) {
   return { min: settings.pot, max: settings.pot * 10 };
+}
+
+/** Games with a banker in seat 0 and a standing bet in the player seats. */
+export const BANKER_GAMES = ['blackjack', 'niu'];
+
+/** The bet range of a banker game, or null for a game without standing bets. */
+export function betLimits(settings) {
+  if (settings.game === 'blackjack') return blackjackLimits(settings);
+  if (settings.game === 'niu') return { min: settings.pot, max: settings.pot * 5 };
+  return null;
+}
+
+/** The stake a purse really plays for a standing bet. A short purse lowers the floor too. */
+export function clampBet(limits, bet, chips) {
+  const low = Math.min(limits.min, chips);
+  return Math.max(low, Math.min(Math.min(limits.max, chips), Math.round(bet ?? limits.min)));
 }
 
 const knownGame = (id) => (Object.hasOwn(SEATS_BY_GAME, id) ? id : 'doudizhu');
@@ -194,7 +225,8 @@ export function sanitiseSettings(input = {}) {
   out.currency = DEFAULT_ROOM_CURRENCY;
   const clamp = (key, value) => {
     const limit = SETTING_LIMITS[key];
-    return Math.min(limit.max, Math.max(limit.min, value));
+    // Whole units only: the engines refuse a fractional ante or bet.
+    return Math.min(limit.max, Math.max(limit.min, Math.round(value)));
   };
   // Either amount can be derived from the other; with neither, the defaults stand.
   const pot = amountOf(input.pot);

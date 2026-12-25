@@ -14,8 +14,13 @@ import { cardFromId } from '../core/cards.js';
 import { gameStats } from '../core/profile.js';
 import { GAMES, READY_GAMES, gameById } from '../games/registry.js';
 import { MAX_BUYIN_BB, minBuyIn, tableAccess } from '../games/holdem/tables.js';
+import { tableAccess as niuAccess, tableEntry as niuEntry } from '../games/niu/tables.js';
+import {
+  MAX_BUYIN_ANTES, minBuyIn as gateMinBuyIn, tableAccess as gateAccess,
+} from '../games/dragongate/tables.js';
 import { SKILLS } from '../games/doudizhu/ai.js';
 import { SKILLS as HOLDEM_SKILLS } from '../games/holdem/ai.js';
+import { SKILLS as GATE_SKILLS } from '../games/dragongate/ai.js';
 import { clear, el } from './dom.js';
 
 // Static literal, no user data, so innerHTML is safe; el() only builds HTML-namespace nodes.
@@ -51,12 +56,15 @@ export function topbar(app) {
 }
 
 // Which cards each menu tile shows. Ids: 53 big joker, 48 two of spades, 3 three of
-// diamonds, 44 ace of spades, 41 king of hearts.
+// diamonds, 44 ace of spades, 41 king of hearts, 40 king of spades, 46 ace of clubs,
+// 43 king of diamonds.
 const TILE_FANS = {
   doudizhu: { ids: [53, 48], opts: { style: 'bold' } },
   big2: { ids: [48, 3], opts: { style: 'bold' } },
   blackjack: { ids: [44, 41], opts: {} },
   texas: { ids: [44, 45], opts: { style: 'bold' } },
+  niu: { ids: [40, 44], opts: {} },
+  dragongate: { ids: [46, 43], opts: { style: 'bold' } },
 };
 
 export function renderMenu(app, root) {
@@ -150,7 +158,7 @@ export function renderMenu(app, root) {
       profile.rescueMode
         ? el('div.notice.notice--warn',
             el('b', 'You are on rescue chips. '),
-            `Dou Di Zhu and Big Two are limited to the 400-pot rescue table, and Blackjack's rescue table takes bets with no chips, until you hold ${formatChips(RESCUE_EXIT)}.`)
+            `Dou Di Zhu and Big Two are limited to the 400-pot rescue table, and the rescue tables in Blackjack and Niu Niu take bets with no chips, until you hold ${formatChips(RESCUE_EXIT)}.`)
         : null,
       tiles,
       record,
@@ -207,7 +215,7 @@ export function renderMode(app, root, gameId) {
 
 export function renderLobby(app, root, gameId, variant) {
   if (gameId === 'blackjack') return renderBlackjackScreen(app, root, (mod) => mod.renderBlackjackLobby(app, root, variant));
-  if (gameId === 'texas') return renderHoldemLobby(app, root);
+  if (Object.hasOwn(STAKE_PICKERS, gameId)) return renderStakeLobby(app, root, gameId);
   const game = gameById(gameId);
   const profile = app.profile;
   const isBig2 = gameId === 'big2';
@@ -290,26 +298,61 @@ export function renderLobby(app, root, gameId, variant) {
   );
 }
 
-// Hold'em tables are priced by blinds, not by a pot, so they have their own picker.
-function renderHoldemLobby(app, root) {
-  const game = gameById('texas');
+// Games whose tables are priced by their own ladder (blinds, bets, antes), not by
+// economy.js's pots, share one picker. Each says what a table card shows.
+const STAKE_PICKERS = {
+  texas: {
+    access: (profile) => tableAccess(profile.bankroll),
+    price: (table) => [`${formatChips(table.sb, true)}/${formatChips(table.bb, true)}`, 'blinds'],
+    meta: (table) => [
+      `Bots: ${HOLDEM_SKILLS[table.skill]?.name ?? table.skill}`,
+      `Buy-in up to ${formatChips(table.bb * MAX_BUYIN_BB, true)}`,
+      `Min ${formatChips(minBuyIn(table), true)}`,
+    ],
+    sub: `You sit down with up to ${MAX_BUYIN_BB} big blinds, or your whole bankroll if that is less. Whatever you win or lose over the session comes straight out of your chips, so a bust costs you the buy-in and nothing more.`,
+  },
+  niu: {
+    access: (profile) => niuAccess(profile.bankroll, profile.rescueMode),
+    price: (table) => [formatChips(table.min, true), 'minimum bet'],
+    meta: (table) => [
+      `Max ${formatChips(table.max, true)}`,
+      ...(table.rescue
+        ? ['No entry fee', 'No bankruptcy']
+        : [`Entry ${formatChips(niuEntry(table), true)}`]),
+    ],
+    sub: 'Bet against the banker, or take the bank yourself. A hand can pay seven times the bet, so away from the rescue table you can stake no more than a seventh of your chips.',
+  },
+  dragongate: {
+    access: (profile) => gateAccess(profile.bankroll),
+    price: (table) => [formatChips(table.ante, true), 'ante'],
+    meta: (table) => [
+      `Bots: ${GATE_SKILLS[table.skill]?.name ?? table.skill}`,
+      `Buy-in up to ${formatChips(table.ante * MAX_BUYIN_ANTES, true)}`,
+      `Min ${formatChips(gateMinBuyIn(table), true)}`,
+    ],
+    sub: `You sit down with up to ${MAX_BUYIN_ANTES} antes, or your whole bankroll if that is less. Whatever you win or lose comes straight out of your chips.`,
+  },
+};
+
+function renderStakeLobby(app, root, gameId) {
+  const game = gameById(gameId);
+  const picker = STAKE_PICKERS[gameId];
   const profile = app.profile;
   clear(root);
   const grid = el('div.lobbies');
-  for (const { table, locked, reason } of tableAccess(profile.bankroll)) {
+  for (const { table, locked, reason } of picker.access(profile)) {
+    if (table.rescue && !profile.rescueMode) continue;
+    const [price, unit] = picker.price(table);
     grid.append(el('button', {
-      class: 'lobby',
+      class: `lobby${table.rescue ? ' lobby--rescue' : ''}`,
       type: 'button',
       disabled: locked,
-      onclick: () => app.go('table', { gameId: 'texas', lobbyId: table.id }),
+      onclick: () => app.go('table', { gameId, lobbyId: table.id }),
     },
-      el('div.lobby__pot', `${formatChips(table.sb, true)}/${formatChips(table.bb, true)}`, el('small', 'blinds')),
+      el('div.lobby__pot', price, el('small', unit)),
       el('div.lobby__name', table.name),
-      el('div.lobby__meta',
-        el('span', `Bots: ${HOLDEM_SKILLS[table.skill]?.name ?? table.skill}`),
-        el('span', `Buy-in up to ${formatChips(table.bb * MAX_BUYIN_BB, true)}`),
-        el('span', `Min ${formatChips(minBuyIn(table), true)}`)),
-      el('p.lobby__blurb', table.blurb),
+      el('div.lobby__meta', ...picker.meta(table).map((text) => el('span', text))),
+      table.blurb ? el('p.lobby__blurb', table.blurb) : null,
       locked ? el('p.lobby__lock', reason) : null,
     ));
   }
@@ -318,9 +361,9 @@ function renderHoldemLobby(app, root) {
     el('main.page',
       el('button.back-link', { type: 'button', onclick: () => app.go('menu') }, '← All games'),
       el('div.page__head',
-        el('span.eyebrow', game.name),
+        el('span.eyebrow', game.name, game.nameZh ? ` ${game.nameZh}` : null),
         el('h1.page__title', 'Choose a table'),
-        el('p.page__sub', `You sit down with up to ${MAX_BUYIN_BB} big blinds, or your whole bankroll if that is less. Whatever you win or lose over the session comes straight out of your chips, so a bust costs you the buy-in and nothing more.`),
+        el('p.page__sub', picker.sub),
       ),
       grid,
       el('div.rule'),

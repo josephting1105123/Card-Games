@@ -1009,8 +1009,8 @@ test('a Texas Hold\'em room seats six, plays a hand with four bots, and settles 
 });
 
 /** A RoomHub driven without sockets: each fake connection records what it was sent. */
-function directHub() {
-  const hub = new RoomHub({ botStepMs: 1, dealGraceMs: 0 });
+function directHub(options = { botStepMs: 1, dealGraceMs: 0 }) {
+  const hub = new RoomHub(options);
   let n = 0;
   const conn = () => {
     const c = {
@@ -2278,6 +2278,10 @@ function playAlong(hub, c) {
       else if (v.you.canBankerHit) move = { t: 'bj_hit' };
       else if (v.you.canStand) move = { t: 'bj_stand' };
       else if (v.you.canHit) move = { t: 'bj_hit' };
+    } else if (v.game === 'niu') {
+      if (v.you.canShow) move = { t: C2S.NIU_SHOW };
+    } else if (v.game === 'dragongate') {
+      if (v.legal) move = { t: C2S.GATE_ACT, action: { type: 'pass' } };
     } else if (v.phase !== 'finished' && v.turn === v.seat && v.legal) {
       move = { t: C2S.HOLDEM_ACT, action: { type: v.legal.canCheck ? 'check' : 'call' } };
     }
@@ -2507,7 +2511,7 @@ test('shrinking to three seats benches a dropped player before a connected one',
 
 // --- leaving and rejoining while the hand is still running -----------------------
 
-const GAMES = ['doudizhu', 'big2', 'blackjack', 'texas'];
+const GAMES = ['doudizhu', 'big2', 'blackjack', 'texas', 'niu', 'dragongate'];
 const START = 1_000;
 const PURSE = 400;
 
@@ -2708,4 +2712,334 @@ test('a newcomer mid-hand does not push the next bot move back', (t) => {
     return;
   }
   assert.fail('no seed gave a bot the first turn');
+});
+
+// --- Niu Niu and In Between ------------------------------------------------------
+
+const niuOff = { game: 'niu', fillBots: false, pot: 10, startingChips: 1_000 };
+const gateOff = { game: 'dragongate', fillBots: false, pot: 10, startingChips: 1_000 };
+const coins = (room) => [...room.chips.values()].reduce((sum, chips) => sum + chips, 0);
+
+/** Every card id a view names: cards themselves, and the bull, pair and swap lists of a hand. */
+function cardIds(value, found = new Set()) {
+  if (!value || typeof value !== 'object') return found;
+  if (typeof value.id === 'number') found.add(value.id);
+  for (const [key, child] of Object.entries(value)) {
+    if ((key === 'bull' || key === 'pairIds') && Array.isArray(child)) {
+      for (const item of child) if (typeof item === 'number') found.add(item);
+    }
+    cardIds(child, found);
+  }
+  return found;
+}
+
+/** No VIEW may name a card another seat (or a seat dealt to a bot) has not shown. */
+function watchHidden(room, conn, viewerSeat) {
+  // Collected, not asserted here: a throw inside a send would be swallowed as a room fault.
+  const seen = [];
+  seen.leaks = [];
+  const next = conn.onmsg;
+  conn.onmsg = (m) => {
+    if (m.t === S2C.VIEW && m.view.game === 'niu') {
+      const { round, players } = room.state;
+      // Through JSON, so this reads what went over the wire.
+      const named = cardIds(JSON.parse(JSON.stringify(m.view)));
+      [round.banker, ...round.players].forEach((p, seat) => {
+        if (!p || p.shown || (seat === viewerSeat && !players[seat].isBot)) return;
+        for (const card of p.cards) if (named.has(card.id)) seen.leaks.push(`seat ${seat}'s ${card.id} reached seat ${viewerSeat}`);
+      });
+      // The control: a card this viewer may see has to be found by the same match.
+      const own = viewerSeat === 0 ? round.banker : round.players[viewerSeat - 1];
+      if (own && !players[viewerSeat].isBot) {
+        for (const card of own.cards) if (!named.has(card.id)) seen.leaks.push(`own ${card.id} not matched`);
+      }
+      seen.push(m.view);
+    }
+    next?.(m);
+  };
+  return seen;
+}
+
+for (const [settings, names] of [[niuOff, ['Alice', 'Bob', 'Cara']], [gateOff, ['Alice', 'Bob', 'Cara']]]) {
+  test(`${settings.game}: rooms with and without bots play ten hands and conserve the coins`, async (t) => {
+    for (const fillBots of [false, true]) {
+      const { hub, c, room, finished } = table(t, { ...settings, fillBots }, names);
+      for (const name of names) playAlong(hub, c[name]);
+      let total = null;
+      for (let hand = 0; hand < 10; hand++) {
+        hub.handle(c.Alice, { t: hand ? 'again' : 'start' });
+        // Bots are topped up at the deal, so the total is taken after it.
+        total = coins(room);
+        await finished(room);
+        assert.equal(room.lastResult.game, settings.game);
+        assert.equal(room.lastResult.rows.reduce((sum, row) => sum + row.delta, 0), 0);
+        assert.equal(coins(room), total);
+      }
+    }
+  });
+}
+
+test('niu: hidden hands stay hidden, humans show in either order, and rows name the hands', async (t) => {
+  for (const order of [['Bob', 'Cara'], ['Cara', 'Bob']]) {
+    const { hub, c, room, finished } = table(t, { ...niuOff, fillBots: true }, ['Alice', 'Bob', 'Cara']);
+    const views = ['Alice', 'Bob', 'Cara'].map((name, seat) => watchHidden(room, c[name], seat));
+    hub.handle(c.Alice, { t: 'start' });
+    // Both humans show before any bot timer has run.
+    for (const name of order) hub.handle(c[name], { t: C2S.NIU_SHOW });
+    await waitFor(() => room.state.round.phase === 'banker');
+    hub.handle(c.Alice, { t: C2S.NIU_SHOW });
+    await finished(room);
+    for (const list of views) {
+      assert.ok(list.length > 0);
+      assert.deepEqual(list.leaks, []);
+    }
+    for (const row of room.lastResult.rows) {
+      assert.equal(typeof row.label, 'string');
+      assert.ok([1, 2, 3, 5, 7].includes(row.multiple));
+    }
+  }
+});
+
+test('niu: a spectator, the wrong seat and the wrong game are refused', async (t) => {
+  const { hub, conn, c, room, error } = table(t, niuOff, ['Alice', 'Bob']);
+  hub.handle(c.Alice, { t: 'start' });
+  assert.equal(error('Alice', { t: C2S.NIU_SHOW }), 'Not the banker’s turn');
+  assert.equal(error('Alice', { t: C2S.GATE_ACT, action: { type: 'pass' } }), 'that move is not part of this game');
+  const watcher = conn();
+  hub.handle(watcher, { t: 'join', code: room.code, name: 'Wen' });
+  hub.handle(watcher, { t: C2S.NIU_SHOW });
+  assert.equal(watcher.sent.at(-1).message, 'you are not seated');
+  hub.handle(c.Bob, { t: C2S.NIU_SHOW });
+  assert.equal(error('Bob', { t: C2S.NIU_SHOW }), 'Not the players’ turn');
+});
+
+test('niu: a drop by the only unshown seat, or by the banker, is finished by a bot', async (t) => {
+  for (const leaver of ['Bob', 'Alice']) {
+    const { hub, c, room, finished } = table(t, niuOff, ['Alice', 'Bob']);
+    hub.handle(c.Alice, { t: 'start' });
+    const total = coins(room);
+    if (leaver === 'Alice') hub.handle(c.Bob, { t: C2S.NIU_SHOW });
+    hub.handle(c[leaver], { t: 'leave' });
+    if (leaver === 'Bob') {
+      await waitFor(() => room.state.round.phase === 'banker');
+      hub.handle(c.Alice, { t: C2S.NIU_SHOW });
+    }
+    await finished(room);
+    assert.equal(purseTotal(room), total);
+  }
+});
+
+test('niu: a member who resumes into a seat dealt to a bot sees no hidden card of it and cannot show', async (t) => {
+  const { hub, conn, c, room, finished } = table(t, { ...niuOff, fillBots: true }, ['Alice', 'Bob']);
+  const { token } = room.members.get(c.Bob.data.member);
+  hub.disconnect(c.Bob);
+  hub.handle(c.Alice, { t: 'start' });
+  const back = conn();
+  const views = watchHidden(room, back, 1);
+  hub.handle(back, { t: 'resume', code: room.code, token });
+  assert.ok(views.length > 0);
+  assert.deepEqual(views[0].players[0].cards, [null, null, null, null, null]);
+  assert.deepEqual(views[0].you, { canShow: false, hand: null });
+  hub.handle(back, { t: C2S.NIU_SHOW });
+  assert.match(back.sent.at(-1).message, /a bot is playing your seat/);
+  await waitFor(() => room.state.round.phase === 'banker');
+  hub.handle(c.Alice, { t: C2S.NIU_SHOW });
+  await finished(room);
+  assert.deepEqual(views.leaks, []);
+});
+
+test('niu: a player who drops and resumes in the same hand takes the seat back and shows', async (t) => {
+  const { hub, conn, c, room, finished } = table(t, niuOff, ['Alice', 'Bob']);
+  const { token } = room.members.get(c.Bob.data.member);
+  hub.handle(c.Alice, { t: 'start' });
+  const total = coins(room);
+  hub.disconnect(c.Bob);
+  const back = conn();
+  const views = watchHidden(room, back, 1);
+  hub.handle(back, { t: 'resume', code: room.code, token });
+  assert.equal(room.state.players[1].isBot, false);
+  assert.equal(views.at(-1).you.canShow, true);
+  assert.ok(views.at(-1).players[0].cards.every((card) => card?.id));
+  hub.handle(back, { t: C2S.NIU_SHOW });
+  hub.handle(c.Alice, { t: C2S.NIU_SHOW });
+  await finished(room);
+  assert.deepEqual(views.leaks, []);
+  assert.equal(coins(room), total);
+});
+
+test('In Between: the player on a gate who drops and resumes gets the turn back', async (t) => {
+  const { hub, conn, c, room, finished } = table(t, gateOff, ['Alice', 'Bob']);
+  hub.handle(c.Alice, { t: 'start' });
+  const total = coins(room);
+  await waitFor(() => room.state.phase === 'gate');
+  const seat = room.state.turn;
+  const [on, other] = seat === 0 ? ['Alice', 'Bob'] : ['Bob', 'Alice'];
+  const { token } = room.members.get(c[on].data.member);
+  hub.disconnect(c[on]);
+  const back = conn();
+  hub.handle(back, { t: 'resume', code: room.code, token });
+  assert.equal(room.state.players[seat].isHuman, true);
+  assert.ok(back.sent.findLast((m) => m.t === S2C.VIEW).view.legal);
+  playAlong(hub, c[other]);
+  playAlong(hub, back);
+  hub.handle(back, { t: C2S.GATE_ACT, action: { type: 'pass' } });
+  assert.notEqual(back.sent.at(-1).t, S2C.ERROR);
+  await finished(room);
+  assert.equal(coins(room), total);
+});
+
+test('niu: four broke players with bots on are refused and the room is left alone', (t) => {
+  const { hub, c, room, error } = table(t, { ...niuOff, fillBots: true }, ['Alice', 'B', 'C', 'D', 'E']);
+  for (const name of ['B', 'C', 'D', 'E']) room.chips.set(c[name].data.member, 0);
+  assert.equal(error('Alice', { t: 'start' }), 'Niu Niu needs someone in a player seat');
+  assert.equal(room.phase, 'lobby');
+  assert.equal(c.Alice.sent.some((m) => /was reset/.test(m.message ?? '')), false);
+});
+
+test('a bet is clamped to the Niu Niu range and dropped when the game changes', (t) => {
+  const { hub, c, room, last } = table(t, { game: 'blackjack', pot: 10, startingChips: 1_000 });
+  const bob = c.Bob.data.member;
+  hub.handle(c.Bob, { t: 'bj_bet', amount: 90 });
+  assert.equal(room.bets.get(bob), 90);
+  hub.handle(c.Alice, { t: 'set_game', game: 'niu' });
+  assert.equal(room.bets.size, 0);
+  const { pot } = room.settings;
+  assert.equal(last('Alice', S2C.ROOM).room.seats[1].bet, pot);
+  hub.handle(c.Bob, { t: 'bj_bet', amount: 999_999 });
+  assert.equal(room.bets.get(bob), pot * 5);
+});
+
+test('In Between: an ante above the starting stack is refused without a reset', (t) => {
+  const { room, error } = table(t, { game: 'dragongate', pot: 2_000, startingChips: 1_000 }, ['Alice']);
+  assert.equal(error('Alice', { t: 'start' }), 'In Between needs two players with coins');
+  assert.equal(room.phase, 'lobby');
+});
+
+test('In Between: the wrong seat and malformed actions are refused and move nothing', async (t) => {
+  const { hub, conn, c, room, error } = table(t, gateOff, ['Alice', 'Bob']);
+  hub.handle(c.Alice, { t: 'start' });
+  await waitFor(() => room.state.phase === 'gate');
+  const [on, off] = room.state.turn === 0 ? ['Alice', 'Bob'] : ['Bob', 'Alice'];
+  const before = JSON.stringify([room.state.pot, room.state.players.map((p) => p.stack)]);
+  assert.equal(error(off, { t: C2S.GATE_ACT, action: { type: 'pass' } }), 'It is not your turn');
+  for (const action of [undefined, null, 'pass', [], { type: 'run' }]) {
+    assert.equal(error(on, { t: C2S.GATE_ACT, action }), 'Unknown action', JSON.stringify(action));
+  }
+  for (const amount of ['10', [10], true, 10.5, -10, 1e9]) {
+    assert.match(error(on, { t: C2S.GATE_ACT, action: { type: 'bet', amount } }), /^Bet from/, JSON.stringify(amount));
+  }
+  const watcher = conn();
+  hub.handle(watcher, { t: 'join', code: room.code, name: 'Wen' });
+  hub.handle(watcher, { t: C2S.GATE_ACT, action: { type: 'pass' } });
+  assert.equal(watcher.sent.at(-1).message, 'you are not seated');
+  assert.equal(JSON.stringify([room.state.pot, room.state.players.map((p) => p.stack)]), before);
+  const view = c[on].sent.findLast((m) => m.t === S2C.VIEW).view;
+  assert.equal('deck' in view || 'rng' in view, false);
+});
+
+test('In Between: the player on a gate drops and a bot takes the turn', async (t) => {
+  const { hub, c, room, finished } = table(t, gateOff, ['Alice', 'Bob']);
+  hub.handle(c.Alice, { t: 'start' });
+  const total = coins(room);
+  await waitFor(() => room.state.phase === 'gate');
+  const [on, other] = room.state.turn === 0 ? ['Alice', 'Bob'] : ['Bob', 'Alice'];
+  playAlong(hub, c[other]);
+  hub.handle(c[on], { t: 'leave' });
+  // The other human may already be on a gate the autopilot has not been shown.
+  if (room.state.phase === 'gate' && room.state.players[room.state.turn].isHuman) {
+    hub.handle(c[other], { t: C2S.GATE_ACT, action: { type: 'pass' } });
+  }
+  await finished(room);
+  assert.equal(purseTotal(room), total);
+});
+
+test('In Between: a member who resumes into a seat dealt to a bot only watches', (t) => {
+  const { hub, conn, c, room } = table(t, { ...gateOff, fillBots: true }, ['Alice', 'Bob']);
+  const { token } = room.members.get(c.Bob.data.member);
+  hub.disconnect(c.Bob);
+  hub.handle(c.Alice, { t: 'start' });
+  const back = conn();
+  hub.handle(back, { t: 'resume', code: room.code, token });
+  assert.equal(room.state.players[1].isHuman, false);
+  assert.equal(back.sent.findLast((m) => m.t === S2C.VIEW).view.legal, null);
+  hub.handle(back, { t: C2S.GATE_ACT, action: { type: 'pass' } });
+  assert.match(back.sent.at(-1).message, /a bot is playing your seat/);
+});
+
+test('a revealed card or a skipped gate is held for revealMs, not botStepMs', (t) => {
+  const adapter = gameAdapter('dragongate');
+  assert.deepEqual(['shown', 'skip', 'gate', 'finished'].map((phase) => adapter.revealMs({ phase })), [2_100, 1_600, 0, 0]);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const cases = [
+    [{}, 'shown', 2_100],
+    [{}, 'skip', 1_600],
+    [{ revealMs: 90, botStepMs: 5 }, 'shown', 90],
+    [{ botStepMs: 5 }, 'shown', 5],
+  ];
+  for (const [options, phase, wait] of cases) {
+    const { hub, conn } = directHub({ dealGraceMs: 0, ...options });
+    t.after(() => hub.close());
+    const host = conn();
+    hub.handle(host, { t: 'create', name: 'Alice', settings: { game: 'dragongate' } });
+    hub.handle(host, { t: 'start' });
+    const room = hub.rooms.get(host.data.room);
+    room.state.phase = phase;
+    const turns = room.state.turnsTaken;
+    hub.scheduleBots(room);
+    t.mock.timers.tick(wait - 1);
+    assert.equal(room.state.turnsTaken, turns, `${phase} moved before ${wait}`);
+    t.mock.timers.tick(1);
+    assert.equal(room.state.turnsTaken, turns + 1, `${phase} did not move at ${wait}`);
+    hub.close();
+  }
+});
+
+test('a drop or resume during a reveal does not restart the pause', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { hub, conn } = directHub({ dealGraceMs: 0 });
+  t.after(() => hub.close());
+  const host = conn();
+  hub.handle(host, { t: 'create', name: 'Alice', settings: { game: 'dragongate' } });
+  hub.handle(host, { t: 'start' });
+  const room = hub.rooms.get(host.data.room);
+  room.state.phase = 'shown';
+  const turns = room.state.turnsTaken;
+  hub.scheduleBots(room);
+  t.mock.timers.tick(2_000);
+  hub.scheduleBots(room);
+  t.mock.timers.tick(100);
+  assert.equal(room.state.turnsTaken, turns + 1);
+});
+
+test('niu: the room shows the bet the deal will use after the pot or the purse changes', (t) => {
+  const { hub, c, room } = table(t, { ...niuOff, pot: 20 }, ['Alice', 'Bob']);
+  const shown = () => c.Alice.sent.findLast((m) => m.t === S2C.ROOM).room.seats[1].bet;
+  hub.handle(c.Bob, { t: C2S.BJ_BET, amount: 100 });
+  assert.equal(shown(), 100);
+  hub.handle(c.Alice, { t: C2S.SETTINGS, settings: { pot: 5 } });
+  assert.equal(shown(), 25);
+  room.chips.set(c.Bob.data.member, 3);
+  hub.broadcastRoom(room);
+  assert.equal(shown(), 3);
+});
+
+test('a reveal nobody was there to see is held in full when they come back', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const { hub, conn } = directHub({ dealGraceMs: 0 });
+  t.after(() => hub.close());
+  const host = conn();
+  hub.handle(host, { t: 'create', name: 'Alice', settings: { game: 'dragongate' } });
+  hub.handle(host, { t: 'start' });
+  const room = hub.rooms.get(host.data.room);
+  const { token } = room.members.get(host.data.member);
+  room.state.phase = 'shown';
+  const turns = room.state.turnsTaken;
+  hub.scheduleBots(room);
+  hub.disconnect(host);
+  t.mock.timers.tick(10_000);
+  hub.handle(conn(), { t: 'resume', code: room.code, token });
+  t.mock.timers.tick(2_099);
+  assert.equal(room.state.turnsTaken, turns);
+  t.mock.timers.tick(1);
+  assert.equal(room.state.turnsTaken, turns + 1);
 });
