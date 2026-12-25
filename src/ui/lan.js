@@ -19,7 +19,7 @@ import { Big2View } from './big2.js';
 import { BjOnlineView } from './bjonline.js';
 import { HoldemView } from './holdem.js';
 import { createRoomPage } from './roompage.js';
-import { createSettingsPanel, holdemBlinds } from './roomsettings.js';
+import { holdemBlinds } from './roomsettings.js';
 import { TableView } from './tableview.js';
 import { wordmark } from './screens.js';
 import { announce, button, clear, el, field, wait } from './dom.js';
@@ -167,7 +167,8 @@ export class LanScreens {
     // Stands in for RESULT.hand against a server that does not send it.
     this.viewHand = null;
     this.roomPage = null;
-    this.createPanel = null;
+    // Set by a create so the room it makes opens on its Game row, once.
+    this.openGameRow = false;
     this.noticeTimer = null;
     this.onResize = null;
     this.keepAlive = null;
@@ -228,15 +229,15 @@ export class LanScreens {
     // Every full screen replaces both the table and the room page.
     this.dropRoomPage();
     this.dropTable();
-    this.createPanel?.destroy();
-    this.createPanel = null;
     clear(this.root);
+    const main = el('main.page', ...children);
     this.root.append(
       el('header.topbar',
         wordmark(),
       ),
-      el('main.page', ...children),
+      main,
     );
+    return main;
   }
 
   backLink(label, onclick) {
@@ -259,6 +260,7 @@ export class LanScreens {
   renderChoice() {
     this.formRun += 1;
     this.reenable = null;
+    this.openGameRow = false;
     this.stopKeepAlive();
     this.shell(
       this.backLink('All games', () => this.app.go('menu')),
@@ -274,8 +276,8 @@ export class LanScreens {
           el('h2.tile__name', 'Create a room'),
           el('p.tile__tag', 'You are the host'),
           el('p.tile__desc', this.online
-            ? 'Pick the game and the starting coins, then share the invite link.'
-            : 'Pick the game and the starting coins, then read out the code.'),
+            ? 'Open a room and share the link. You pick the game inside.'
+            : 'Open a room and read out the code. You pick the game inside.'),
         ),
         el('button.tile', { type: 'button', onclick: () => this.renderJoin() },
           el('h2.tile__name', 'Join a room'),
@@ -300,6 +302,7 @@ export class LanScreens {
   renderJoin({ code = '', fromInvite = false } = {}) {
     this.formRun += 1;
     this.reenable = null;
+    this.openGameRow = false;
     const codeInput = el('input.input.input--code', {
       id: 'join-code', placeholder: 'ABCDE', maxlength: 32, autocapitalize: 'characters', spellcheck: 'false', value: code,
     });
@@ -366,23 +369,16 @@ export class LanScreens {
   renderCreate() {
     this.formRun += 1;
     this.reenable = null;
+    this.openGameRow = false;
     const nameInput = el('input.input', { value: this.name, maxlength: 18, placeholder: 'Your name' });
     const status = el('p.footnote', '');
-    // The panel swaps games by itself, so the typed name is never rebuilt.
-    const panel = createSettingsPanel({
-      mode: 'create',
-      settings: { ...defaultSettings(this.gameId), game: this.gameId, currency: DEFAULT_ROOM_CURRENCY },
-      money: (value, compact = false) => formatMoney(Number(value), DEFAULT_ROOM_CURRENCY, compact),
-      onChange: () => {},
-      onGame: (id) => { this.gameId = knownGame(id); },
-    });
 
     const submit = el('button.btn.btn--primary.btn--big', { type: 'button', onclick: () => go() }, 'Open the room');
     const go = async () => {
       if (submit.disabled) return;
       const attempt = ++this.formRun;
       submit.disabled = true;
-      this.reenable = () => { submit.disabled = false; };
+      this.reenable = () => { submit.disabled = false; this.openGameRow = false; };
       this.name = nameInput.value.trim() || 'Host';
       rememberName(this.name);
       status.textContent = 'Starting the room…';
@@ -397,35 +393,34 @@ export class LanScreens {
           return;
         }
         status.textContent = 'Opening the room…';
-        const settings = { currency: DEFAULT_ROOM_CURRENCY, ...panel.value() };
-        this.gameId = knownGame(settings.game);
+        // The server needs a game to build the seats; the host picks the real one inside.
+        const settings = { ...defaultSettings('doudizhu'), currency: DEFAULT_ROOM_CURRENCY };
+        this.gameId = settings.game;
+        // Set here, not on submit: a refused first socket runs reenable while the retry goes on.
+        this.openGameRow = true;
         client.createRoom(this.name, settings);
       } catch (error) {
         if (attempt !== this.formRun) return;
         status.textContent = String(error?.message ?? error);
         submit.disabled = false;
+        this.openGameRow = false;
       }
     };
+    nameInput.addEventListener('keydown', (event) => {
+      // Enter that only confirms an IME composition is not a submit.
+      if (event.key === 'Enter' && !event.isComposing) go();
+    });
 
     this.shell(
       this.backLink(this.modeName, () => this.renderChoice()),
-      el('div.page__head',
-        el('h1.page__title', 'Create a room'),
-        el('p.page__sub', 'Pick the game, the table and how many coins everyone starts with, then send the invite link. You can change them between hands.'),
-      ),
+      el('h1.page__title', 'Create a room'),
       this.reachable() ? null : this.notReachable(),
-      el('div.card-panel',
-        el('div.form-grid',
-          field('Your name', nameInput),
-        ),
-        el('div.btn-row--spaced', panel.node),
-        el('div.btn-row.btn-row--spaced',
-          submit,
-        ),
+      el('div.create',
+        field('Your name', nameInput),
+        submit,
         status,
       ),
-    );
-    this.createPanel = panel;
+    ).classList.add('page--calm', 'page--create');
   }
 
   async connect(url, timeoutMs) {
@@ -609,8 +604,10 @@ export class LanScreens {
         hostInfo: this.client?.hostInfo,
         money: (value, compact) => this.money(value, compact),
         handlers: this.roomHandlers(),
+        openRow: this.openGameRow ? 'game' : null,
       });
-      this.shell(page.node);
+      this.openGameRow = false;
+      this.shell(page.node).classList.add('page--calm', 'page--room');
       this.roomPage = page;
     }
     this.roomPage.update({ room: this.room, you: this.you, hostInfo: this.client?.hostInfo });
@@ -1159,8 +1156,6 @@ export class LanScreens {
     clearResume();
     this.dismissedHand = null;
     this.dropRoomPage();
-    this.createPanel?.destroy();
-    this.createPanel = null;
     this.dropTable();
   }
 

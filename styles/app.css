@@ -38,6 +38,11 @@ body {
    background there and leave a seam. The table keeps the fixed height. */
 html:not(.at-table) body { height: auto; min-height: 100%; }
 
+/* Create a room and the room page drop the flower print, so the one thing to do
+   there is the only thing calling for attention. */
+html:has(main.page--calm) { background: var(--cloth-plain); scrollbar-color: var(--hairline-strong) var(--cloth-plain); }
+html:has(main.page--calm) body { background: var(--cloth-plain); }
+
 /* Classes below set size and colour; face, weight and tracking come from here. */
 h1, h2, h3 { font-family: var(--font-display); font-weight: 800; letter-spacing: -0.02em; }
 
@@ -473,6 +478,17 @@ button.tile:active,
 .input--code { font-size: 24px; letter-spacing: 0.18em; text-align: center; }
 .switch-row { display: flex; align-items: center; gap: 10px; font-size: 15px; }
 
+/* --- create a room and room page chrome ----------------------------------- */
+
+/* The gutters are inside max-width, so they are added to keep the column itself at size. */
+.page--create { max-width: calc(640px + 2 * var(--gutter)); }
+.page--room { max-width: calc(920px + 2 * var(--gutter)); padding-bottom: var(--s-24); }
+.page--calm .page__title { color: var(--ink); }
+.create { display: flex; flex-direction: column; gap: 16px; margin-top: 18px; }
+.create .btn { width: 100%; }
+/* The cream halo is for text on the print, which these screens do not have. */
+.create .footnote { margin: 0; text-shadow: none; }
+
 /* --- room page ------------------------------------------------------------ */
 
 .rp {
@@ -483,38 +499,40 @@ button.tile:active,
 .rp [hidden], .rs [hidden] { display: none !important; }
 .rp-card {
   background: var(--stock); border: 1px solid var(--hairline); border-radius: var(--r-ui);
-  box-shadow: var(--shadow-paper);
 }
-.rp-top { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 18px; padding: 14px 20px; margin-bottom: 14px; }
+.rp-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 18px; padding: 14px 20px; margin-bottom: 14px; }
 .rp-code small { display: block; font: 700 12.5px/1 var(--font-display); color: var(--text-tertiary); margin-bottom: 6px; }
 .rp-code__value {
-  font: 800 38px/1 var(--font-display); letter-spacing: 0.16em; color: var(--red-deep);
+  font: 800 38px/1 var(--font-display); letter-spacing: 0.16em; color: var(--ink);
   font-variant-numeric: tabular-nums;
 }
 .rp-link {
   flex: 1; min-width: 0; font: inherit; font-size: 14px; color: var(--text-tertiary);
   background: none; border: 0; padding: 8px 4px; text-overflow: ellipsis;
 }
+/* The link is out of the way until something focuses it (keyboard, or the
+   share fallback). It must not add height: blurring would move the page under
+   the next click. */
+.rp-link:not(:focus) { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); }
+.rp-link:focus { flex: 1 1 0; }
+.page .rp-top .btn { border-color: var(--hairline-strong); box-shadow: none; color: var(--ink); }
+.page .rp-top .btn:hover:not(:disabled) { background: var(--quiet-fill); }
 .rp-address { flex: 1 1 260px; margin: 0; font-size: 14px; color: var(--text-tertiary); overflow-wrap: anywhere; }
 
 .rp-grid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 14px; align-items: start; }
 .rp-panel { padding: 18px 20px; min-width: 0; }
 .rp-head {
   display: flex; justify-content: space-between; align-items: baseline; gap: 10px;
-  margin: 0 0 12px; font-size: 19px; color: var(--red-deep);
+  margin: 0 0 12px; font-size: 19px; color: var(--ink);
 }
 .rp-head span { font: 400 14px var(--font); letter-spacing: 0; color: var(--text-tertiary); text-align: right; }
 .rp-head--more { margin-top: 18px; }
-.rp-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
-.rp-seat {
-  display: flex; align-items: center; gap: 12px; min-height: 62px; padding: 8px 12px;
-  border: 1px solid var(--hairline); border-radius: var(--r-lg); background: var(--white);
-}
-.rp-seat.is-you { border-color: var(--red); box-shadow: inset 0 0 0 1px var(--red); }
-.rp-seat.is-free { border-style: dashed; border-color: var(--hairline-strong); background: none; }
+.rp-list { list-style: none; margin: 0; padding: 0; display: grid; }
+.rp-seat { display: flex; align-items: center; gap: 12px; min-height: 60px; padding: 6px 0; }
+.rp-seat + .rp-seat { border-top: 1px solid var(--hairline); }
 .rp-av {
   flex: none; width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center;
-  border: 1px solid var(--red); background: var(--red); color: var(--on-red); font: 800 16px var(--font-display);
+  border: 1px solid var(--hairline); background: var(--quiet-fill); color: var(--text-secondary); font: 800 16px var(--font-display);
 }
 .is-free .rp-av { background: none; border: 1px dashed var(--hairline-strong); color: var(--text-tertiary); }
 .rp-who { flex: 1; min-width: 0; line-height: 1.3; }
@@ -523,10 +541,17 @@ button.tile:active,
 .rp-who small { display: block; font-size: 13.5px; color: var(--text-tertiary); overflow-wrap: anywhere; }
 .rp-tag {
   display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: var(--r-pill);
-  background: var(--red-tint); color: var(--red-hover); font: 700 12px/1.5 var(--font-display);
+  background: var(--quiet-fill); color: var(--text-secondary); font: 700 12px/1.5 var(--font-display);
+  white-space: nowrap;
 }
-.page .rp-act { flex: none; padding: 5px 14px; font-size: 14px; white-space: nowrap; }
-.rp .bj-lobby-bet { margin-top: 12px; }
+/* Text buttons: the underline says pressable without a box on every seat. */
+.page .rp-act {
+  flex: none; padding: 5px 10px; font-size: 14px; white-space: nowrap;
+  border-color: transparent; background: transparent; box-shadow: none; color: var(--text-secondary);
+  text-decoration: underline; text-underline-offset: 3px;
+}
+.page .rp-act:hover:not(:disabled) { background: var(--quiet-fill); color: var(--ink); }
+.rp .bj-lobby-bet { margin: 0 0 8px; }
 .page .rp .bj-bet-step__btn { min-width: 44px; }
 
 .rp-bar {
@@ -541,12 +566,26 @@ button.tile:active,
 .rp-notice:empty { display: none; }
 .rp-waiting { color: var(--text-secondary); max-width: 46ch; }
 
-/* --- room settings (create form and room page) ----------------------------- */
+/* --- room settings (room page) --------------------------------------------- */
 
 .rs-controls { border: 0; margin: 0; padding: 0; min-width: 0; }
-.rs-field { margin-top: 16px; }
-.rs-field:first-child { margin-top: 0; }
-.rs-label { margin: 0 0 6px; font: 700 14px var(--font-display); color: var(--text-secondary); }
+.rs-field { border-bottom: 1px solid var(--hairline); }
+.rs-field:last-child { border-bottom: 0; }
+.rs-row {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 8px 4px;
+  font: inherit; text-align: left; color: var(--ink); background: none; border: 0; cursor: pointer;
+}
+.rs-row:disabled { cursor: default; }
+.rs-label { flex: none; font: 700 14px var(--font-display); color: var(--text-secondary); }
+/* A long value wraps inside its own column, so the chevron stays put. */
+.rs-value { flex: 1 1 0; min-width: 0; text-align: right; font-size: 14px; line-height: 1.35; overflow-wrap: anywhere; }
+.rs-chev {
+  flex: none; width: 7px; height: 7px; margin-right: 2px; transform: rotate(45deg);
+  border: solid var(--text-tertiary); border-width: 0 2px 2px 0;
+}
+.rs-row[aria-expanded="true"] .rs-chev { transform: rotate(225deg); }
+.rs-row:disabled .rs-chev { opacity: 0.35; }
+.rs-body { padding: 2px 0 14px; }
 .rs-grid { display: grid; gap: 6px; }
 .rs-grid--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .rs-grid--4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -560,11 +599,11 @@ button.tile:active,
 .rs-btn small { font: 400 13px/1.3 var(--font); color: var(--text-tertiary); }
 .rs-btn:hover:not(:disabled) { background: var(--red-tint); }
 .rs-btn[aria-pressed="true"], .rs-btn[aria-pressed="true"]:hover:not(:disabled) {
-  background: var(--red); border-color: var(--red); color: var(--on-red);
+  /* The inset ring makes a 2px edge without changing the button's size. */
+  background: var(--quiet-fill); border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); color: var(--ink);
 }
-.rs-btn[aria-pressed="true"] small { color: var(--on-red); }
 .rs-controls:disabled .rs-btn { cursor: default; opacity: 0.65; }
-.rs-sub { margin-left: 14px; padding-left: 12px; border-left: 2px solid var(--red); }
+.rs-sub { margin-left: 14px; padding-left: 12px; border-left: 2px solid var(--hairline-strong); }
 .rs-select, .rs-other { width: 100%; min-height: 44px; }
 .rs-other { margin-top: 6px; }
 .rs-hint { margin: 6px 0 0; font-size: 13.5px; line-height: 1.4; color: var(--text-tertiary); }
@@ -579,16 +618,17 @@ button.tile:active,
 
 @media (max-width: 760px) {
   .rp-grid { grid-template-columns: minmax(0, 1fr); }
-  .rp-top { justify-content: space-between; padding: 12px 16px; }
+  .rp-top { position: relative; padding: 12px 16px; }
+  /* No room beside the code here, so the link lies over what is below. */
+  .rp-link:focus {
+    position: absolute; left: 0; top: 100%; width: 100%; z-index: 2;
+    background: var(--stock); border: 1px solid var(--hairline); border-radius: var(--r-ui);
+  }
   .rp-code__value { font-size: 30px; }
   .rp-panel { padding: 16px; }
   .rp-bar { padding: 10px 14px; }
   /* A refusal takes its own line above, so Deal stays put beside the game. */
   .rp-bar .rp-notice, .rp-bar .rp-blocked { order: -1; flex: 1 0 100%; max-width: none; }
-  /* The link is out of the way on a phone, but focusing it (keyboard, or the
-     share fallback) brings it onto its own row. */
-  .rp-link:not(:focus) { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); }
-  .rp-link:focus { flex: 1 0 100%; order: 3; }
   .rp-address { order: 3; }
 }
 /* Phone landscape: little height, so the way out, the code and the bar each
@@ -598,29 +638,25 @@ button.tile:active,
   .rp { display: flex; flex-wrap: wrap; align-items: center; column-gap: 8px; }
   .rp :is(button, input, select) { scroll-margin: 70px 0 60px; }
   .page .rp .back-link { flex: none; min-height: 40px; margin: 0; padding: 4px 12px; }
-  .rp-top { flex: 1 1 0; min-width: 0; flex-wrap: nowrap; justify-content: space-between; gap: 10px; padding: 2px 6px 2px 12px; margin: 0; }
+  .rp-top { flex: 1 1 0; min-width: 0; flex-wrap: nowrap; gap: 10px; padding: 2px 6px 2px 12px; margin: 0; }
   .rp-code { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
   .rp-code small { margin: 0; font-size: 12px; }
   .rp-code__value { font-size: 22px; }
-  /* As on a phone: out of the way until something focuses it. */
-  .rp-link:not(:focus) { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); }
-  .rp-link:focus { flex: 1 1 0; order: 0; padding: 4px; }
+  .rp-link:focus { padding: 4px; }
   .rp-address { flex: 1 1 0; min-width: 0; order: 0; font-size: 12px; line-height: 1.3; }
   .page .rp .btn { min-height: 40px; padding: 4px 12px; font-size: 14px; }
   .rp-grid { flex: 1 0 100%; gap: 8px; margin-top: 6px; }
   .rp-panel { padding: 8px 10px; }
   .rp-head { margin-bottom: 4px; font-size: 16px; line-height: 1.3; }
   .rp-head--more { margin-top: 8px; }
-  .rp-list { gap: 5px; }
-  .rp-seat { min-height: 48px; gap: 10px; padding: 3px 8px; line-height: 1.2; }
+  .rp-seat { min-height: 48px; gap: 10px; padding: 3px 0; line-height: 1.2; }
   .rp-av { width: 28px; height: 28px; font-size: 14px; }
   .rp-who { line-height: 1.2; }
   .rp-name { font-size: 15px; }
   .rp-who small { font-size: 12.5px; }
-  .rp .bj-lobby-bet { margin-top: 6px; }
-  .rp .rs-field { margin-top: 8px; }
-  .rp .rs-field:first-child { margin-top: 0; }
-  .rp .rs-label { margin-bottom: 3px; }
+  .rp .bj-lobby-bet { margin: 0 0 4px; }
+  .rp .rs-row { min-height: 40px; padding-top: 3px; padding-bottom: 3px; }
+  .rp .rs-body { padding-bottom: 8px; }
   .rp .rs-btn { min-height: 40px; padding: 3px 10px; }
   .rp .rs-btn small { font-size: 12px; line-height: 1.2; }
   .rp-bar { flex: 1 0 100%; gap: 4px 10px; min-height: 44px; padding: 1px 4px 1px 14px; margin-top: 8px; bottom: calc(2px + env(safe-area-inset-bottom)); }

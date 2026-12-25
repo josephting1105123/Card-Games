@@ -1,8 +1,8 @@
 /**
- * The room settings panel, shared by the create form and the room page so the
- * two can never offer different things. It builds its controls once and patches
- * them in place afterwards: a ROOM frame arrives whenever anyone does anything,
- * and it must not steal focus or wipe an amount somebody is half way through.
+ * The room page's settings panel: controls for the host, a summary for guests.
+ * It builds its controls once and patches them in place afterwards: a ROOM
+ * frame arrives whenever anyone does anything, and it must not steal focus or
+ * wipe an amount somebody is half way through.
  */
 
 import { SKILLS as BIG2_SKILLS } from '../games/big2/ai.js';
@@ -70,18 +70,30 @@ function choice(label, sub, onclick) {
 
 const press = (node, on) => node.setAttribute('aria-pressed', on ? 'true' : 'false');
 
-function group(label, ...children) {
-  return el('div.rs-field', { role: 'group', 'aria-label': label }, el('p.rs-label', label), ...children);
+let panels = 0; // keeps row ids apart when two panels are on the page
+
+/** One setting: a header that says the current value, and its controls, shown on demand. */
+function group(uid, label, onToggle, ...children) {
+  const head = el('button.rs-row', {
+    type: 'button', id: `${uid}-head`, 'aria-expanded': 'false', 'aria-controls': `${uid}-body`, onclick: onToggle,
+  });
+  const shown = el('span.rs-value');
+  head.append(el('span.rs-label', label), shown, el('span.rs-chev', { 'aria-hidden': 'true' }));
+  const body = el('div.rs-body', { id: `${uid}-body`, role: 'group', 'aria-label': label }, ...children);
+  body.hidden = true;
+  return { field: el('div.rs-field', head, body), head, body, shown };
 }
 
 export function createSettingsPanel({
-  mode, settings, money, onChange, onGame, disabled = false, pursesDiffer = false, notes,
+  mode, settings, money, onChange, onGame, disabled = false, pursesDiffer = false, notes, openRow = null,
 }) {
   let state = { mode, disabled, pursesDiffer, notes };
   let value = pick(settings);
   let typing = false; // the Other box holds something not yet committed
   let pending = null; // an amount waiting for "Reset everyone to N?"
   let ui = null;
+  let open = openRow; // the one row showing its controls, or null
+  const uid = `rs${++panels}`;
   const node = el('div.rs');
 
   const editable = () => state.mode !== 'guest' && !state.disabled;
@@ -144,8 +156,27 @@ export function createSettingsPanel({
     chooseStack(n, ask);
   }
 
+  function toggle(id) {
+    if (!editable()) return;
+    // A press need not move focus, so the Other box may not have committed yet.
+    commitOther('stay');
+    // The reset question has to be answered before anything covers it.
+    if (pending !== null) {
+      open = 'coins';
+      render();
+      ui.keep.focus();
+      return;
+    }
+    open = open === id ? null : id;
+    render();
+  }
+
   function buildControls() {
-    const u = {};
+    const u = { rows: {} };
+    const row = (id, label, ...children) => {
+      u.rows[id] = group(`${uid}-${id}`, label, () => toggle(id), ...children);
+      return u.rows[id].field;
+    };
     u.games = onlineGames().map((def) => {
       const btn = choice(titleOf(def), def.onlineSeatsLabel ?? `${SEATS_BY_GAME[def.id]} players`, () => chooseGame(def.id));
       return [def.id, btn];
@@ -158,17 +189,17 @@ export function createSettingsPanel({
     })]);
     u.leftover = el('div.rs-sub.rs-grid.rs-grid--2', { role: 'group', 'aria-label': 'Card left over' },
       u.leftovers.map(([, b]) => b));
-    u.tableField = group('Table', el('div.rs-grid', u.tables[0][1], u.tables[1][1], u.leftover, u.tables[2][1]));
+    u.tableField = row('table', 'Table', el('div.rs-grid', u.tables[0][1], u.tables[1][1], u.leftover, u.tables[2][1]));
 
     u.fills = FILLS.map(([id, label]) => [id, choice(label, null, () => {
       if (value.fillBots !== id) change({ fillBots: id });
     })]);
-    u.fillField = group('Empty seats', el('div.rs-grid.rs-grid--2', u.fills.map(([, b]) => b)));
+    u.fillField = row('fill', 'Empty seats', el('div.rs-grid.rs-grid--2', u.fills.map(([, b]) => b)));
 
     u.skill = el('select.input.rs-select', { 'aria-label': 'Bot strength' });
     u.skill.addEventListener('change', () => change({ botSkill: u.skill.value }));
     u.skillKey = '';
-    u.skillField = el('div.rs-field', el('p.rs-label', 'Bot strength'), u.skill);
+    u.skillField = row('skill', 'Bot strength', u.skill);
 
     u.presets = STACK_PRESETS.map((n) => [n, choice(amount(n), n === SUGGESTED_STACK ? 'suggested' : null, () => chooseStack(n))]);
     u.other = el('input.input.rs-other', {
@@ -205,11 +236,11 @@ export function createSettingsPanel({
       // Sends the stack the room already has: the point is the reset itself.
       onclick: () => { if (editable()) onChange?.({ startingChips: value.startingChips }); },
     }, 'Reset everyone\'s coins');
-    u.coinField = group('Starting coins',
+    u.coinField = row('coins', 'Starting coins',
       el('div.rs-grid.rs-grid--4', u.presets.map(([, b]) => b)), u.other, u.hint, u.ask, u.resetAll);
 
     u.root = el('fieldset.rs-controls',
-      group('Game', el('div.rs-grid.rs-grid--2', u.games.map(([, b]) => b))),
+      row('game', 'Game', el('div.rs-grid.rs-grid--2', u.games.map(([, b]) => b))),
       u.tableField, u.fillField, u.skillField, u.coinField);
     return u;
   }
@@ -233,6 +264,38 @@ export function createSettingsPanel({
     if (value.game === 'blackjack') return false;
     if (value.game === 'texas' && !fillsBots(value)) return false;
     return !(state.mode === 'host' && state.notes?.noBotSeats);
+  }
+
+  /** Big Two's table choice in words; three13's own label already counts the cards. */
+  function tableText() {
+    const [id, label, sub] = TABLES.find(([t]) => t === value.big2Table) ?? TABLES[0];
+    return id === 'four13' ? `${label}, ${sub}` : label;
+  }
+
+  function renderRows() {
+    const u = ui;
+    const def = onlineGames().find((g) => g.id === value.game);
+    const coins = money(value.startingChips);
+    const texts = {
+      game: def ? titleOf(def) : value.game,
+      table: tableText(),
+      fill: value.fillBots ? 'Filled with bots' : 'Left empty',
+      skill: skillLabel(value.game, value.botSkill),
+      coins: state.mode === 'host' && state.pursesDiffer ? `${coins}, players now differ` : `${coins}`,
+    };
+    // A row that has stopped applying, or a hand being played, counts as closed for good.
+    if (state.disabled || (open !== null && (!u.rows[open] || u.rows[open].field.hidden))) open = null;
+    for (const [id, r] of Object.entries(u.rows)) {
+      if (r.shown.textContent !== texts[id]) r.shown.textContent = texts[id];
+      const expanded = id === open;
+      const gone = r.field.hidden;
+      const held = gone ? r.field.contains(document.activeElement)
+        : !expanded && !r.body.hidden && r.body.contains(document.activeElement);
+      r.head.setAttribute('aria-expanded', String(expanded));
+      r.body.hidden = !expanded;
+      // A row that has gone cannot take focus back; Game always applies.
+      if (held) (gone ? u.rows.game : r).head.focus();
+    }
   }
 
   function renderControls() {
@@ -274,6 +337,7 @@ export function createSettingsPanel({
     u.ask.hidden = pending === null;
     if (pending !== null) u.askText.textContent = `Reset everyone to ${amount(pending)}?`;
     u.resetAll.hidden = !(state.mode === 'host' && state.pursesDiffer && pending === null);
+    renderRows();
   }
 
   function summary() {
@@ -296,6 +360,7 @@ export function createSettingsPanel({
       ui = null;
       typing = false;
       pending = null;
+      open = null;
       clear(node).append(summary());
       return;
     }

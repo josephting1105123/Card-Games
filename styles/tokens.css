@@ -47,6 +47,9 @@
   /* ----- Brand palette ----- */
   --stock: #FFFDF8;
   --white: #FFFFFF;
+  /* Quiet fills: a pressed choice, and the print-free cloth of the room screens. */
+  --quiet-fill: #F3ECDF;
+  --cloth-plain: #EAE1D2;
   --hairline: #E3DCCF;
   --hairline-strong: #BFB3A3;
 
