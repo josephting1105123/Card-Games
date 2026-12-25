@@ -219,8 +219,9 @@ export class RoomHub {
       chips: new Map(),
       // Standing blackjack bets by member id; they outlive a hand and apply at the next deal.
       bets: new Map(),
-      // Chips of players who left, by lower-cased name, so leaving between hands
-      // and coming back neither wipes a stack nor hands out a fresh one.
+      // Chips of players who left, by lower-cased name, so leaving and coming
+      // back neither wipes a stack nor hands out a fresh one. A purse the running
+      // hand still has to pay stays in `chips` until the hand is over.
       departed: new Map(),
       handNo: 0,
       dealKey: null,
@@ -267,9 +268,8 @@ export class RoomHub {
       }
     }
     if (seatIndex === null && room.members.size >= MAX_MEMBERS) {
-      // A seated member who dropped mid-hand is still named by state.players, so
-      // releasing them would stash their chips and then settle() would mint a
-      // second purse for the same id; only the stands are fair game until the hand ends.
+      // A seated member who dropped mid-hand still has a resume to come back to
+      // this hand; only the stands are fair game until it ends.
       const evict = longestGone((m) => room.phase !== 'playing' || m.seat === null);
       if (!evict) return this.fail(conn, 'that room is full');
       this.releaseSeat(room, evict);
@@ -278,9 +278,13 @@ export class RoomHub {
     // Nobody connected is left to run the room if the host's seat was just evicted.
     const host = room.members.get(room.hostId);
     if (!host || !host.connected) room.hostId = member.id;
+    const wasEmpty = room.emptySince !== undefined;
     delete room.emptySince;
     this.sendRoom(room, member, { code });
     this.broadcastRoom(room);
+    // The bots stopped when the last person left. Only then: rescheduling for
+    // every newcomer would keep pushing the next bot move back.
+    if (wasEmpty && room.phase === 'playing') this.scheduleBots(room);
     return undefined;
   }
 
@@ -288,10 +292,19 @@ export class RoomHub {
   seat(room, conn, rawName, seatIndex) {
     const seat = seatIndex ?? null;
     const name = cleanName(rawName) || `Player ${seat === null ? room.members.size + 1 : seat + 1}`;
+    const key = name.toLowerCase();
+    // Someone back before the hand they left is over takes that purse with them.
+    // Two leavers can share a name; the connection says whose is whose, if it is the same one.
+    const purses = (room.state?.players ?? []).filter(
+      (p) => this.isLeaverPurse(room, p) && p.name.replace(BOT_SUFFIX, '').toLowerCase() === key,
+    );
+    const left = purses.find((p) => p.id === conn.id) ?? purses[0];
     // The member id stays fixed for the life of the seat; conn.id changes with
-    // every reconnect, so lookups go through conn.data.member instead.
+    // every reconnect, so lookups go through conn.data.member instead. A
+    // connection that left mid-hand still has its old id on a purse.
+    const id = room.chips.has(conn.id) ? randomBytes(8).toString('hex') : conn.id;
     const member = {
-      id: conn.id,
+      id,
       name,
       seat,
       conn,
@@ -300,9 +313,16 @@ export class RoomHub {
     };
     if (seat !== null) room.seats[seat] = member.id;
     room.members.set(member.id, member);
-    const key = name.toLowerCase();
-    room.chips.set(member.id, room.departed.get(key) ?? room.settings.startingChips);
-    room.departed.delete(key);
+    if (left) {
+      // settle() pays by the id in the hand, so that moves along with the purse.
+      // The name keeps its suffix: the bot plays this hand out.
+      room.chips.set(member.id, room.chips.get(left.id));
+      room.chips.delete(left.id);
+      left.id = member.id;
+    } else {
+      room.chips.set(member.id, room.departed.get(key) ?? room.settings.startingChips);
+      room.departed.delete(key);
+    }
     conn.data.room = room.code;
     conn.data.seat = seat;
     conn.data.member = member.id;
@@ -664,13 +684,21 @@ export class RoomHub {
   }
 
   /**
+   * Whether this player of the hand left it with a purse still keyed by their id.
+   * Real bots carry no " (bot)" suffix.
+   */
+  isLeaverPurse(room, player) {
+    return !room.members.has(player.id) && room.chips.has(player.id) && BOT_SUFFIX.test(player.name);
+  }
+
+  /**
    * Someone who left mid-hand kept their purse keyed by member id so a settlement
    * could pay it; once the hand is over (settled or abandoned) file it under their
-   * name so a rejoin finds it. Real bots carry no " (bot)" suffix and are left alone.
+   * name so a rejoin finds it.
    */
   stashLeavers(room) {
     for (const player of room.state?.players ?? []) {
-      if (room.members.has(player.id) || !room.chips.has(player.id) || !BOT_SUFFIX.test(player.name)) continue;
+      if (!this.isLeaverPurse(room, player)) continue;
       this.stash(room, player.name.replace(BOT_SUFFIX, ''), room.chips.get(player.id));
       room.chips.delete(player.id);
     }
@@ -716,16 +744,7 @@ export class RoomHub {
       this.scheduleBots(room);
     }
     if (explicit) {
-      room.bets.delete(member.id);
-      // state.players[seat].id still names this member, so a running hand settles
-      // into the right purse (settle() then files it under their name); only the
-      // seat itself is freed.
-      if (holdsSeat) {
-        room.members.delete(member.id);
-        room.seats[member.seat] = null;
-      } else {
-        this.releaseSeat(room, member);
-      }
+      this.releaseSeat(room, member);
     } else {
       member.disconnectedAt = Date.now();
     }
@@ -769,6 +788,7 @@ export class RoomHub {
     const host = room.members.get(room.hostId);
     if (!host || !host.connected) room.hostId = member.id;
     delete member.disconnectedAt;
+    const wasEmpty = room.emptySince !== undefined;
     delete room.emptySince;
     conn.data.room = room.code;
     conn.data.seat = member.seat;
@@ -791,19 +811,24 @@ export class RoomHub {
       // letting the bot take the turn the player just came back to.
       this.scheduleBots(room);
       this.broadcastViews(room);
-    } else if (holdsHand) {
-      this.sendView(room, member);
+    } else {
+      if (holdsHand) this.sendView(room, member);
+      // A spectator alone in the room still has to restart the bots.
+      if (playing && wasEmpty) this.scheduleBots(room);
     }
     if (room.phase === 'finished' && room.lastResult && holdsHand) member.conn.sendJson(room.lastResult);
     this.broadcastRoom(room);
     return undefined;
   }
 
-  /** Free a member's seat outside a running hand, keeping their chips for a rejoin. */
+  /** Free a member's seat, keeping their chips for a rejoin. */
   releaseSeat(room, member) {
     room.members.delete(member.id);
     room.bets.delete(member.id);
     if (member.seat !== null) room.seats[member.seat] = null;
+    // A running hand that names this member still has to pay them: the purse
+    // stays under their id until settle() or isolate() files it.
+    if (room.phase === 'playing' && room.state?.players.some((p) => p.id === member.id)) return;
     this.stash(room, member.name, room.chips.get(member.id));
     room.chips.delete(member.id);
   }

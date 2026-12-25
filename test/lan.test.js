@@ -8,7 +8,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { WsConnection, acceptKey, attachWebSocket } from '../server/ws.js';
 import { RoomHub } from '../server/rooms.js';
 import { gameAdapter } from '../server/games.js';
-import { BIG2_MIN_STACK, BOT_SKILLS, C2S, S2C, dealProblem, potForStack, sanitiseSettings } from '../src/net/protocol.js';
+import { BIG2_MIN_STACK, BOT_SKILLS, C2S, MAX_MEMBERS, S2C, dealProblem, potForStack, sanitiseSettings } from '../src/net/protocol.js';
 import { DEFAULT_ROOM_CURRENCY, SOLO_CURRENCY } from '../src/core/currency.js';
 import { ALPHABET, CODE_LENGTH, formatCode, generateCode, parseCode, socketUrlFor } from '../src/net/roomcode.js';
 import { legalPlays } from '../src/games/doudizhu/moves.js';
@@ -2503,4 +2503,209 @@ test('shrinking to three seats benches a dropped player before a connected one',
   assert.deepEqual(room.seats, [ids.Alice, ids.Dan, ids.Cara]);
   assert.equal(room.members.get(ids.Bob).seat, null);
   assert.equal(room.chips.get(ids.Bob), 1_000);
+});
+
+// --- leaving and rejoining while the hand is still running -----------------------
+
+const GAMES = ['doudizhu', 'big2', 'blackjack', 'texas'];
+const START = 1_000;
+const PURSE = 400;
+
+const purseTotal = (room) => [...room.chips.values(), ...room.departed.values()].reduce((a, b) => a + b, 0);
+
+/** Alice hosts, Bob holds a short purse, a hand is running and Bob has left it. */
+function leftMidHand(t, game = 'texas') {
+  const setup = table(t, { game, pot: 10, startingChips: START });
+  const { hub, c, room } = setup;
+  const bobId = c.Bob.data.member;
+  room.chips.set(bobId, PURSE);
+  hub.options.makeSeed = () => 'resume-0';
+  hub.handle(c.Alice, { t: 'start' });
+  const total = purseTotal(room);
+  const seat = room.state.players.findIndex((p) => p.id === bobId);
+  hub.handle(c.Bob, { t: 'leave' });
+  assert.equal(room.phase, 'playing', `${game}: the hand is still running`);
+  const join = (name, conn = setup.conn()) => {
+    hub.handle(conn, { t: 'join', code: room.code, name });
+    return conn;
+  };
+  // Bots play every seat once Alice drops; someone else has to stay connected.
+  const finish = async () => {
+    hub.disconnect(c.Alice);
+    await waitFor(() => room.phase === 'finished');
+    return room.lastResult.rows.find((row) => row.seat === seat);
+  };
+  return { ...setup, bobId, seat, total, join, finish };
+}
+
+const chipsOf = (room, conn) => room.chips.get(conn.data.member);
+
+for (const game of GAMES) {
+  test(`${game}: rejoining mid-hand returns the leaver's own purse and mints nothing`, async (t) => {
+    const { room, total, join, finish } = leftMidHand(t, game);
+    const bob = join('Bob');
+    assert.equal(chipsOf(room, bob), PURSE);
+    assert.equal(purseTotal(room), total);
+    const row = await finish();
+    assert.equal(chipsOf(room, bob), PURSE + row.delta);
+    assert.equal(room.departed.has('bob'), false);
+    assert.equal(purseTotal(room), total);
+  });
+
+  test(`${game}: a lone player who leaves and rejoins mid-hand sees it finish`, async (t) => {
+    const { hub, conn, c, room } = table(t, { game, startingChips: START }, ['Solo']);
+    hub.options.makeSeed = () => 'resume-0';
+    hub.handle(c.Solo, { t: 'start' });
+    hub.handle(c.Solo, { t: 'leave' });
+    assert.equal(room.phase, 'playing');
+    const again = conn();
+    hub.handle(again, { t: 'join', code: room.code, name: 'Solo' });
+    await waitFor(() => room.phase === 'finished');
+  });
+
+  test(`${game}: a rejoined spectator who drops and resumes alone sees the hand finish`, async (t) => {
+    const { hub, conn, c, room } = table(t, { game, startingChips: START }, ['Solo']);
+    hub.options.makeSeed = () => 'resume-0';
+    hub.handle(c.Solo, { t: 'start' });
+    hub.handle(c.Solo, { t: 'leave' });
+    const again = conn();
+    hub.handle(again, { t: 'join', code: room.code, name: 'Solo' });
+    const { token } = room.members.get(again.data.member);
+    hub.disconnect(again);
+    assert.equal(room.phase, 'playing');
+    hub.handle(conn(), { t: 'resume', code: room.code, token });
+    await waitFor(() => room.phase === 'finished');
+  });
+}
+
+for (const [label, name] of [['the same', 'Bob'], ['a different', 'Zed']]) {
+  test(`rejoining mid-hand on the same connection under ${label} name keeps the purses straight`, async (t) => {
+    const { c, room, total, join, finish } = leftMidHand(t);
+    join(name, c.Bob);
+    assert.equal(chipsOf(room, c.Bob), name === 'Bob' ? PURSE : START);
+    assert.equal(purseTotal(room), name === 'Bob' ? total : total + START);
+    const row = await finish();
+    if (name === 'Bob') assert.equal(chipsOf(room, c.Bob), PURSE + row.delta);
+    else {
+      assert.equal(chipsOf(room, c.Bob), START);
+      assert.equal(room.departed.get('bob'), PURSE + row.delta);
+    }
+  });
+}
+
+test('a leaver\'s purse is claimed by name without case, and only once', async (t) => {
+  const { room, total, join, finish } = leftMidHand(t);
+  const first = join('bob');
+  const second = join('Bob');
+  assert.equal(chipsOf(room, first), PURSE);
+  assert.equal(chipsOf(room, second), START);
+  const row = await finish();
+  assert.equal(chipsOf(room, first), PURSE + row.delta);
+  assert.equal(purseTotal(room), total + START);
+});
+
+test('of two leavers with one name, a player back on their own connection gets their own purse', (t) => {
+  const { hub, c, room } = table(t, { game: 'texas', startingChips: START }, ['Alice', 'Player', 'Cara']);
+  const cara = c.Cara;
+  room.members.get(cara.data.member).name = 'Player';
+  room.chips.set(c.Player.data.member, PURSE);
+  room.chips.set(cara.data.member, 1_600);
+  hub.options.makeSeed = () => 'resume-0';
+  hub.handle(c.Alice, { t: 'start' });
+  hub.handle(c.Player, { t: 'leave' });
+  hub.handle(cara, { t: 'leave' });
+  assert.equal(room.phase, 'playing');
+  hub.handle(cara, { t: 'join', code: room.code, name: 'Player' });
+  assert.equal(chipsOf(room, cara), 1_600);
+  hub.handle(c.Player, { t: 'join', code: room.code, name: 'Player' });
+  assert.equal(chipsOf(room, c.Player), PURSE);
+});
+
+test('leaving and rejoining twice in one hand still moves one purse',async (t) => {
+  const { hub, c, room, total, join, finish } = leftMidHand(t);
+  join('Bob', c.Bob);
+  hub.handle(c.Bob, { t: 'leave' });
+  assert.equal(purseTotal(room), total);
+  join('Bob', c.Bob);
+  assert.equal(chipsOf(room, c.Bob), PURSE);
+  const row = await finish();
+  assert.equal(chipsOf(room, c.Bob), PURSE + row.delta);
+  assert.equal(purseTotal(room), total);
+
+  // Between hands the same player's purse is filed, not left keyed by their id.
+  const bobId = c.Bob.data.member;
+  hub.handle(c.Bob, { t: 'leave' });
+  assert.equal(room.departed.get('bob'), PURSE + row.delta);
+  assert.equal(room.chips.has(bobId), false);
+});
+
+test('a member who only dropped keeps their purse from a namesake', (t) => {
+  const { hub, conn, c, room } = table(t, { game: 'texas', startingChips: START });
+  const bobId = c.Bob.data.member;
+  room.chips.set(bobId, PURSE);
+  hub.options.makeSeed = () => 'resume-0';
+  hub.handle(c.Alice, { t: 'start' });
+  hub.disconnect(c.Bob);
+  const other = conn();
+  hub.handle(other, { t: 'join', code: room.code, name: 'Bob' });
+  assert.equal(chipsOf(room, other), START);
+  assert.equal(room.chips.get(bobId), PURSE);
+});
+
+test('a rejoiner watches, and resumes by token still watching with the purse intact', (t) => {
+  const { hub, conn, room, join } = leftMidHand(t);
+  const bob = join('Bob');
+  const { token } = room.members.get(bob.data.member);
+  const refused = () => {
+    hub.handle(bob, { t: C2S.HOLDEM_ACT, action: { type: 'call' } });
+    assert.equal(bob.sent.at(-1).message, 'you are not seated');
+  };
+  refused();
+  hub.disconnect(bob);
+  const back = conn();
+  hub.handle(back, { t: 'resume', code: room.code, token });
+  assert.equal(back.data.seat, null);
+  assert.equal(chipsOf(room, back), PURSE);
+  assert.equal([...bob.sent, ...back.sent].some((m) => m.t === S2C.VIEW), false);
+});
+
+test('a rejoiner evicted from full stands leaves their purse to be filed', async (t) => {
+  const { hub, room, total, join, finish } = leftMidHand(t);
+  const bob = join('Bob');
+  const bobId = bob.data.member;
+  hub.disconnect(bob);
+  for (let i = 0; room.members.size < MAX_MEMBERS; i++) join(`Fan ${i}`);
+  join('Late');
+  assert.equal(room.members.has(bobId), false);
+  assert.equal(room.chips.get(bobId), PURSE);
+  assert.equal(room.departed.has('bob'), false);
+  const row = await finish();
+  assert.equal(room.departed.get('bob'), PURSE + row.delta);
+  assert.equal(purseTotal(room), total + (MAX_MEMBERS - 1) * START);
+});
+
+test('a fault mid-hand leaves a rejoiner with their purse', (t) => {
+  t.mock.method(console, 'error', () => {});
+  const { hub, room, join } = leftMidHand(t);
+  const bob = join('Bob');
+  hub.isolate(room, new Error('boom'));
+  assert.equal(chipsOf(room, bob), PURSE);
+  assert.equal(room.departed.has('bob'), false);
+});
+
+test('a newcomer mid-hand does not push the next bot move back', (t) => {
+  for (let i = 0; i < 40; i++) {
+    const { hub, conn, c, room } = table(t, { game: 'big2' }, ['Alice']);
+    hub.options.botStepMs = 5_000;
+    hub.options.makeSeed = () => `timer-${i}`;
+    hub.handle(c.Alice, { t: 'start' });
+    if (!room.adapter.isBotTurn(room.state)) continue;
+    const timer = room.botTimer;
+    assert.ok(timer, 'a bot move is pending');
+    hub.handle(conn(), { t: 'join', code: room.code, name: 'Newcomer' });
+    assert.equal(room.members.size, 2);
+    assert.ok(room.botTimer === timer, 'the pending bot move keeps its timer');
+    return;
+  }
+  assert.fail('no seed gave a bot the first turn');
 });
