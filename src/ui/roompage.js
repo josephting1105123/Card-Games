@@ -24,17 +24,18 @@ function personRow(withAction) {
     avatar: el('span.rp-av', { 'aria-hidden': 'true' }),
     name: el('b'),
     tag: el('span.rp-tag', 'Host'),
+    you: el('span.rp-tag', 'You'),
     sub: el('small'),
     button: withAction ? el('button.btn.rp-act', { type: 'button' }) : null,
     action: null,
   };
   row.button?.addEventListener('click', () => row.action?.());
   row.node = el('li.rp-seat', row.avatar,
-    el('div.rp-who', el('span.rp-name', row.name, row.tag), row.sub), row.button);
+    el('div.rp-who', el('span.rp-name', row.name, row.tag, row.you), row.sub), row.button);
   return row;
 }
 
-export function createRoomPage({ online, inviteUrl, hostInfo, money, handlers }) {
+export function createRoomPage({ online, inviteUrl, hostInfo, money, handlers, openRow = null }) {
   let host = hostInfo;
   let room = null;
   let you = null;
@@ -64,11 +65,10 @@ export function createRoomPage({ online, inviteUrl, hostInfo, money, handlers })
   const watchList = el('ul.rp-list');
   const watching = el('div', el('h2.rp-head.rp-head--more', 'Watching'), watchList);
   const players = el('section.rp-card.rp-panel', { 'aria-label': 'Players' },
-    el('h2.rp-head', 'Players', count), seatList, betBox, watching);
+    el('h2.rp-head', 'Players', count), betBox, seatList, watching);
 
-  const note = el('span', 'only you can change these');
   const settingsBox = el('section.rp-card.rp-panel', { 'aria-label': 'Settings' },
-    el('h2.rp-head', 'Settings', note));
+    el('h2.rp-head', 'Settings'));
 
   const title = el('b');
   const fill = el('small');
@@ -136,6 +136,7 @@ export function createRoomPage({ online, inviteUrl, hostInfo, money, handlers })
       setText(row.name, name);
       setText(row.sub, parts.join(' · '));
       row.tag.hidden = free || !seat.isHost;
+      row.you.hidden = free || seat.id !== you;
       row.node.classList.toggle('is-free', free);
       row.node.classList.toggle('is-you', seat.id === you);
 
@@ -200,6 +201,7 @@ export function createRoomPage({ online, inviteUrl, hostInfo, money, handlers })
       setText(row.name, `${String(person.name)}${person.connected === false ? ' (away)' : ''}`);
       setText(row.sub, money(person.chips));
       row.tag.hidden = !person.isHost;
+      row.you.hidden = person.id !== you;
       row.node.classList.toggle('is-you', person.id === you);
       if (watchList.children[index] !== row.node) watchList.insertBefore(row.node, watchList.children[index] ?? null);
     });
@@ -215,7 +217,6 @@ export function createRoomPage({ online, inviteUrl, hostInfo, money, handlers })
         .some((p) => typeof p.chips === 'number' && p.chips !== room.settings.startingChips),
       notes: { noBotSeats: room.seats.every((s) => s.id && s.connected !== false) },
     };
-    note.hidden = !isHost;
     if (panel) {
       panel.update(next);
       return;
@@ -223,6 +224,7 @@ export function createRoomPage({ online, inviteUrl, hostInfo, money, handlers })
     panel = createSettingsPanel({
       ...next,
       money,
+      openRow,
       onChange: (patch) => handlers.onSettings(patch),
       onGame: (id) => handlers.onGame(id),
     });
